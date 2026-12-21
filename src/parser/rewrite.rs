@@ -559,7 +559,10 @@ pub(super) fn strip_fulltext_parsers(
                     }
                 };
             }
-            if !matches!(index_options.parser.name.as_str(), "" | "ngram" | "mixed") {
+            if !matches!(
+                index_options.parser.name.as_str(),
+                "" | "ngram" | "mixed" | "jieba"
+            ) {
                 return Err(super::entry::parse_error_with_spec_at_zero(
                     crate::error::catalog::ER_FUNCTION_NOT_DEFINED,
                     format!("Function '{}' is not defined", index_options.parser.name),
@@ -579,7 +582,8 @@ pub(super) fn strip_fulltext_parsers(
                 .map_or(defaults.max_token_size, |n| n as usize);
             if min > max
                 || (ngram && (opts.min_token_size.is_some() || opts.max_token_size.is_some()))
-                || (index_options.parser.name.is_empty() && opts.ngram_size.is_some())
+                || (matches!(index_options.parser.name.as_str(), "" | "jieba")
+                    && opts.ngram_size.is_some())
             {
                 return Err(invalid());
             }

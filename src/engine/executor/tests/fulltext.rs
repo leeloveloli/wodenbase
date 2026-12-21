@@ -2919,3 +2919,167 @@ fn fulltext_grouped_having_and_locking_join_scores_remain_bound() {
         }
     }
 }
+
+#[test]
+fn fulltext_jieba_parser_search_boolean_diagnostics_and_reopen() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    {
+        let e = open_strict_ft_engine(dir.path());
+        // Reject ngram_size on jieba parser.
+        assert!(
+            e.execute(
+                "CREATE TABLE bad_j (id INT PRIMARY KEY, s TEXT, FULLTEXT ft (s) WITH PARSER jieba WITH (ngram_size=2))"
+            )
+            .is_err()
+        );
+        // Reject 3rd ngram_size arg on FT_TOKENS(..., 'jieba', 2).
+        assert!(e.execute("SELECT FT_TOKENS('测试', 'jieba', 2)").is_err());
+
+        e.execute(
+            "CREATE TABLE parts (id INT PRIMARY KEY, body TEXT NOT NULL, FULLTEXT KEY ft_body (body) WITH PARSER jieba)",
+        )
+        .unwrap();
+        e.execute(
+            "INSERT INTO parts VALUES \
+             (1, '内六角圆柱头螺栓 M8 304不锈钢'), \
+             (2, '深沟球轴承 SKF-6308 电机主轴 温升过快'), \
+             (3, '伺服电机驱动轴 45号钢调质处理'), \
+             (4, '汽车底盘车架 粤B12345 焊缝连锡虚焊'), \
+             (5, '单独的 轴 字测试')",
+        )
+        .unwrap();
+
+        let create = rows_to_strings(exec_set(&e, "SHOW CREATE TABLE parts"));
+        assert!(
+            create[0][1].contains("WITH PARSER `jieba`"),
+            "unexpected SHOW CREATE TABLE: {}",
+            create[0][1]
+        );
+        // Round-trip SHOW CREATE TABLE output by replaying it under a new table name.
+        let rt_ddl = create[0][1].replacen("`parts`", "`parts_rt`", 1);
+        e.execute(&rt_ddl).unwrap();
+        e.execute("INSERT INTO parts_rt VALUES (1, '伺服电机驱动轴')")
+            .unwrap();
+        assert_eq!(
+            first_col(exec_set(
+                &e,
+                "SELECT id FROM parts_rt WHERE MATCH(body) AGAINST('轴')",
+            )),
+            vec!["1".to_string()]
+        );
+
+        // Single-char CJK query hits standalone/suffix '轴' without dropping to short_word.
+        let axis = first_col(exec_set(
+            &e,
+            "SELECT id FROM parts WHERE MATCH(body) AGAINST('轴') ORDER BY id",
+        ));
+        assert_eq!(axis, vec!["3".to_string(), "5".to_string()]);
+
+        // Multi-char query '主轴' stays precise (zero 1-gram false positives on '驱动轴').
+        let spindle = first_col(exec_set(
+            &e,
+            "SELECT id FROM parts WHERE MATCH(body) AGAINST('主轴') ORDER BY id",
+        ));
+        assert_eq!(spindle, vec!["2".to_string()]);
+
+        // Alphanumeric codes & mixed CJK+code stay intact.
+        let code = first_col(exec_set(
+            &e,
+            "SELECT id FROM parts WHERE MATCH(body) AGAINST('SKF-6308') ORDER BY id",
+        ));
+        assert_eq!(code, vec!["2".to_string()]);
+        let plate = first_col(exec_set(
+            &e,
+            "SELECT id FROM parts WHERE MATCH(body) AGAINST('粤B12345') ORDER BY id",
+        ));
+        assert_eq!(plate, vec!["4".to_string()]);
+
+        // Boolean conjunction over segmented Chinese compound query.
+        let bolt = first_col(exec_set(
+            &e,
+            "SELECT id FROM parts WHERE MATCH(body) AGAINST('+内六角螺栓' IN BOOLEAN MODE) ORDER BY id",
+        ));
+        assert_eq!(bolt, vec!["1".to_string()]);
+
+        // Standalone FT_TOKENS & FT_TOKEN_TRACE (including nested overlapping sub-words!).
+        for sample in ["内六角圆柱头螺栓 SKF-6308 驱动轴", "中华人民共和国"] {
+            for func in ["FT_TOKENS", "FT_TOKEN_TRACE"] {
+                let tok_json =
+                    first_col(exec_set(&e, &format!("SELECT {func}('{sample}', 'jieba')")));
+                let toks: serde_json::Value = serde_json::from_str(&tok_json[0]).unwrap();
+                let arr = toks.as_array().unwrap();
+                assert!(!arr.is_empty());
+                for item in arr {
+                    let s = item["start"].as_u64().unwrap() as usize;
+                    let end = item["end"].as_u64().unwrap() as usize;
+                    let expected: String = sample.chars().skip(s).take(end - s).collect();
+                    assert_eq!(
+                        item["text"].as_str().unwrap(),
+                        expected,
+                        "{func}({sample}) span [{s},{end}) mismatch: {item}"
+                    );
+                }
+            }
+        }
+
+        // Verify FT_TOKEN_TRACE reports short_word, stopword, and indexed reasons accurately.
+        let trace_json = first_col(exec_set(
+            &e,
+            "SELECT FT_TOKEN_TRACE('a the SKF-6308 驱动轴', 'jieba')",
+        ));
+        let trace_arr: serde_json::Value = serde_json::from_str(&trace_json[0]).unwrap();
+        let reasons: Vec<(&str, &str)> = trace_arr
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| (x["text"].as_str().unwrap(), x["reason"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            reasons,
+            vec![
+                ("a", "short_word"),
+                ("the", "stopword"),
+                ("SKF", "indexed"),
+                ("6308", "indexed"),
+                ("驱动", "indexed"),
+                ("轴", "indexed"),
+            ]
+        );
+
+        // Custom Chinese stopword_list + case-sensitive collation support.
+        e.execute(
+            "CREATE TABLE parts_cs (id INT PRIMARY KEY, body TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs NOT NULL, \
+             FULLTEXT KEY ft_cs (body) WITH PARSER jieba WITH (stopwords=1, stopword_list='测试'))",
+        )
+        .unwrap();
+        e.execute("INSERT INTO parts_cs VALUES (1, '测试 驱动轴 SKF'), (2, '驱动轴 skf')")
+            .unwrap();
+        assert!(first_col(exec_set(
+            &e,
+            "SELECT id FROM parts_cs WHERE MATCH(body) AGAINST('测试')",
+        ))
+        .is_empty());
+        assert_eq!(
+            first_col(exec_set(
+                &e,
+                "SELECT id FROM parts_cs WHERE MATCH(body) AGAINST('SKF')",
+            )),
+            vec!["1".to_string()]
+        );
+
+        let hl = first_col(exec_set(
+            &e,
+            "SELECT FT_HIGHLIGHT(body, 'SKF-6308 主轴', 20) FROM parts WHERE id = 2 AND MATCH(body) AGAINST('SKF-6308 主轴')",
+        ));
+        assert!(hl[0].contains("<mark>SKF</mark>"), "got {}", hl[0]);
+        assert!(hl[0].contains("<mark>主轴</mark>"), "got {}", hl[0]);
+    }
+
+    // Reopen from disk to verify persisted FulltextMeta catalog validation for parser='jieba'.
+    let e2 = open_strict_ft_engine(dir.path());
+    let after = first_col(exec_set(
+        &e2,
+        "SELECT id FROM parts WHERE MATCH(body) AGAINST('轴') ORDER BY id",
+    ));
+    assert_eq!(after, vec!["3".to_string(), "5".to_string()]);
+}

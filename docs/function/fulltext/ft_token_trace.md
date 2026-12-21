@@ -16,7 +16,7 @@ FT_TOKEN_TRACE(column [, sample])
 | Parameter | Required | Accepted Types | Description |
 | --- | --- | --- | --- |
 | `text` | Yes in standalone form | String | Text to analyze using the server defaults |
-| `parser` | No | String | `default`, `ngram` or `mixed` |
+| `parser` | No | String | `default`, `ngram`, `mixed` or `jieba` |
 | `n` | No | Positive integer | Character width for `ngram` or `mixed` |
 | `column` | Yes in indexed form | Text column | A field of a public FULLTEXT index |
 | `sample` | No | String | Replacement text to analyze using the index settings |

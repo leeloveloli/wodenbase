@@ -2494,7 +2494,7 @@ fn reconstruct_index(
         && fulltext.as_ref().is_none_or(|meta| {
             meta.corpus_id == 0
                 || meta.snapshot_origin_txn_id == u64::MAX
-                || !matches!(meta.parser.as_str(), "" | "ngram" | "mixed")
+                || !matches!(meta.parser.as_str(), "" | "ngram" | "mixed" | "jieba")
                 || meta.min_token_size.unwrap_or(0) == 0
                 || meta.max_token_size < meta.min_token_size
                 || meta.ngram_size.unwrap_or(0) == 0

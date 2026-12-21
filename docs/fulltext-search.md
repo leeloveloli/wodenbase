@@ -1,7 +1,7 @@
 # Full-Text Search
 
 wodenbase supports `FULLTEXT` indexes over `CHAR`, `VARCHAR`, and `TEXT` columns,
-BM25 and BM25F ranking, boolean search, and the `ngram` and `mixed` parsers.
+BM25 and BM25F ranking, boolean search, and the `ngram`, `mixed`, and `jieba` parsers.
 
 ```sql
 CREATE TABLE articles (
@@ -162,7 +162,7 @@ For accent-insensitive collations, only ASCII-digit grams currently qualify
 for this prefilter; other tokens retain the ordinary LIKE scan. Binary and
 accent-sensitive collations retain their existing token eligibility.
 
-### Mixed text, token preview and highlighting
+### Mixed text, Jieba Chinese segmentation, token preview and highlighting
 
 `WITH PARSER mixed` is a wodenbase extension. Continuous runs of Han
 characters, kana and Hangul use the configured ngram window. Other
@@ -171,6 +171,13 @@ starts a new run, even without whitespace. A CJK run shorter than the
 window produces no gram. Use `ngram_size=1` to index single characters.
 The mixed parser accepts both word-length and ngram settings. The LIKE
 prefilter still requires a dedicated ngram index.
+
+`WITH PARSER jieba` is a wodenbase extension for Chinese dictionary word
+segmentation powered by `jieba-rs` (search mode). Continuous CJK runs are
+segmented by dictionary words and sub-words (including single-character
+words), while non-CJK letters, digits and underscores follow the standard
+word rules (`min_token_size` and `max_token_size`). Because `jieba` does
+not use a fixed ngram window, `ngram_size` is rejected on `jieba` indexes.
 
 ```sql
 SELECT FT_TOKENS('Rust数据库', 'mixed', 2);
@@ -192,8 +199,8 @@ SELECT FT_TOKENS(body, 'Rust全文检索') FROM mixed_docs WHERE id=1;
 ```
 
 - `FT_TOKENS(text [, parser [, n]])` accepts literal text with the process
-  defaults. Supported names are `default`, `ngram` and `mixed`. The optional
-  width applies to the latter two. This preview returns case-normalized
+  defaults. Supported names are `default`, `ngram`, `mixed` and `jieba`. The optional
+  width applies to `ngram` and `mixed`. This preview returns case-normalized
   terms without an index collation.
 - `FT_TOKENS(column [, sample])` uses the matching single-column index or
   the first available public FULLTEXT index containing the column. A sample

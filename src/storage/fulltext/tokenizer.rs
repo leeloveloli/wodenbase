@@ -236,6 +236,7 @@ fn next_token_offset(offset: &mut u64) -> Result<u64, QueryError> {
 pub fn build_tokenizer(parser_name: &str, ngram_size: Option<usize>) -> Box<dyn Tokenizer> {
     let cfg = global_config().clone();
     match parser_name {
+        "jieba" => Box::new(JiebaTokenizer { cfg }),
         "mixed" => {
             let n = ngram_size.unwrap_or(cfg.ngram_size).max(1);
             Box::new(MixedTokenizer {
@@ -261,6 +262,7 @@ pub fn build_tokenizer_from_meta(
 ) -> Box<dyn Tokenizer> {
     let cfg = config_for_meta(meta);
     let tokenizer: Box<dyn Tokenizer> = match meta.parser.as_str() {
+        "jieba" => Box::new(JiebaTokenizer { cfg }),
         "mixed" => Box::new(MixedTokenizer { cfg }),
         "ngram" => Box::new(NgramTokenizer {
             n: cfg.ngram_size,
@@ -851,27 +853,292 @@ pub(crate) fn visit_token_spans(
 ) -> Result<(), QueryError> {
     let cfg = config_for_meta(meta);
     let collator = meta.collation_id.map(|id| (id, ascii_weight_alphabet(id)));
-    let _ = scan_spans(
-        &cfg,
-        &meta.parser,
-        &mut |sink| sink(text.as_bytes()),
-        if trace {
-            ScanMode::Trace
+    let scan_mode = if trace {
+        ScanMode::Trace
+    } else {
+        ScanMode::Index
+    };
+    let emit = |word: &str, pos: u64, start: usize, end: usize, reason: Option<&'static str>| {
+        if reason.is_some() {
+            visit("", pos, start, end, reason)?;
+        } else if let Some((id, alphabet)) = &collator {
+            visit(&normalize_key(word, *id, alphabet), pos, start, end, None)?;
         } else {
-            ScanMode::Index
-        },
-        |word, pos, start, end, reason| {
-            if reason.is_some() {
-                visit("", pos, start, end, reason)?;
-            } else if let Some((id, alphabet)) = &collator {
-                visit(&normalize_key(word, *id, alphabet), pos, start, end, None)?;
-            } else {
-                visit(word, pos, start, end, None)?;
-            }
-            Ok(ControlFlow::Continue(()))
-        },
-    )?;
+            visit(word, pos, start, end, None)?;
+        }
+        Ok(ControlFlow::Continue(()))
+    };
+    if meta.parser == "jieba" {
+        let _ = scan_jieba_spans(&cfg, &mut |sink| sink(text.as_bytes()), scan_mode, emit)?;
+    } else {
+        let _ = scan_spans(
+            &cfg,
+            &meta.parser,
+            &mut |sink| sink(text.as_bytes()),
+            scan_mode,
+            emit,
+        )?;
+    }
     Ok(())
+}
+
+fn jieba_instance() -> &'static jieba_rs::Jieba {
+    static JIEBA: OnceLock<jieba_rs::Jieba> = OnceLock::new();
+    JIEBA.get_or_init(|| {
+        const DICT_GZ: &[u8] = include_bytes!("../../../assets/jieba_dict.txt.gz");
+        let mut reader = std::io::BufReader::new(flate2::read::GzDecoder::new(DICT_GZ));
+        jieba_rs::Jieba::with_dict(&mut reader).expect("embedded jieba dictionary is valid")
+    })
+}
+
+struct JiebaTokenizer {
+    cfg: TokenizerConfig,
+}
+
+fn scan_jieba_spans(
+    cfg: &TokenizerConfig,
+    input: &mut ChunkSource<'_>,
+    mode: ScanMode,
+    mut visit: impl FnMut(
+        &str,
+        u64,
+        usize,
+        usize,
+        Option<&'static str>,
+    ) -> Result<ControlFlow<()>, QueryError>,
+) -> Result<(u64, ControlFlow<()>), QueryError> {
+    let mut word = String::new();
+    let mut word_len = 0usize;
+    let mut word_start = 0usize;
+    let mut cjk_run = String::new();
+    let mut cjk_start = 0usize;
+    let mut at = 0usize;
+    let mut extent = 0u64;
+
+    let flush_word = |word: &mut String,
+                      word_len: &mut usize,
+                      word_start: usize,
+                      end_at: usize,
+                      extent: &mut u64,
+                      visit: &mut dyn FnMut(
+        &str,
+        u64,
+        usize,
+        usize,
+        Option<&'static str>,
+    ) -> Result<ControlFlow<()>, QueryError>|
+     -> Result<ControlFlow<()>, QueryError> {
+        if *word_len == 0 {
+            return Ok(ControlFlow::Continue(()));
+        }
+        let pos = next_token_offset(extent)?;
+        let reason = if *word_len < cfg.min_token_size {
+            Some("short_word")
+        } else if *word_len > cfg.max_token_size {
+            Some("long_word")
+        } else if is_stopword(cfg, word) {
+            Some("stopword")
+        } else {
+            None
+        };
+        let flow = if mode != ScanMode::Index || reason.is_none() {
+            visit(word, pos, word_start, end_at, reason)?
+        } else {
+            ControlFlow::Continue(())
+        };
+        word.clear();
+        *word_len = 0;
+        Ok(flow)
+    };
+
+    let flush_cjk = |cjk_run: &mut String,
+                     cjk_start: usize,
+                     extent: &mut u64,
+                     visit: &mut dyn FnMut(
+        &str,
+        u64,
+        usize,
+        usize,
+        Option<&'static str>,
+    ) -> Result<ControlFlow<()>, QueryError>|
+     -> Result<ControlFlow<()>, QueryError> {
+        if cjk_run.is_empty() {
+            return Ok(ControlFlow::Continue(()));
+        }
+        let mut tokens = jieba_instance().tokenize(cjk_run, jieba_rs::TokenizeMode::Search, true);
+        tokens.sort_by_key(|t| (t.start, t.end));
+        let mut flow = ControlFlow::Continue(());
+        for tok in tokens {
+            let tok_len = tok.end.saturating_sub(tok.start);
+            if tok_len == 0 {
+                continue;
+            }
+            let normalized: std::borrow::Cow<'_, str> = if cfg.preserve_case {
+                std::borrow::Cow::Borrowed(tok.word)
+            } else {
+                std::borrow::Cow::Owned(tok.word.chars().flat_map(char::to_lowercase).collect())
+            };
+            let pos = next_token_offset(extent)?;
+            let reason = if tok_len > cfg.max_token_size {
+                Some("long_word")
+            } else if is_stopword(cfg, &normalized) {
+                Some("stopword")
+            } else {
+                None
+            };
+            if mode != ScanMode::Index || reason.is_none() {
+                flow = visit(
+                    &normalized,
+                    pos,
+                    cjk_start + tok.start,
+                    cjk_start + tok.end,
+                    reason,
+                )?;
+                if flow.is_break() {
+                    break;
+                }
+            }
+        }
+        cjk_run.clear();
+        Ok(flow)
+    };
+
+    let mut flow = ControlFlow::Continue(());
+    visit_utf8_chunks(input, |text| {
+        for ch in text.chars() {
+            if flow.is_break() {
+                break;
+            }
+            let is_cjk = ch.is_alphanumeric() && cjk(ch);
+            let is_mark = word_len != 0 && unicode_normalization::char::is_combining_mark(ch);
+            let is_ordinary = !is_cjk && (ch.is_alphanumeric() || ch == '_' || is_mark);
+
+            if !is_ordinary && word_len != 0 {
+                flow = flush_word(
+                    &mut word,
+                    &mut word_len,
+                    word_start,
+                    at,
+                    &mut extent,
+                    &mut visit,
+                )?;
+                if flow.is_break() {
+                    break;
+                }
+            }
+            if !is_cjk && !cjk_run.is_empty() {
+                flow = flush_cjk(&mut cjk_run, cjk_start, &mut extent, &mut visit)?;
+                if flow.is_break() {
+                    break;
+                }
+            }
+            if is_cjk {
+                if cjk_run.is_empty() {
+                    cjk_start = at;
+                }
+                cjk_run.push(ch);
+            } else if is_ordinary {
+                if word_len == 0 {
+                    word_start = at;
+                }
+                if cfg.preserve_case {
+                    word_len += 1;
+                    if mode == ScanMode::Raw || word_len <= cfg.max_token_size {
+                        word.push(ch);
+                    }
+                } else {
+                    for unit in ch.to_lowercase() {
+                        word_len += 1;
+                        if mode == ScanMode::Raw || word_len <= cfg.max_token_size {
+                            word.push(unit);
+                        }
+                    }
+                }
+            }
+            at += 1;
+        }
+        Ok(())
+    })?;
+    if flow.is_continue() && word_len != 0 {
+        flow = flush_word(
+            &mut word,
+            &mut word_len,
+            word_start,
+            at,
+            &mut extent,
+            &mut visit,
+        )?;
+    }
+    if flow.is_continue() && !cjk_run.is_empty() {
+        flow = flush_cjk(&mut cjk_run, cjk_start, &mut extent, &mut visit)?;
+    }
+    Ok((extent, flow))
+}
+
+impl Tokenizer for JiebaTokenizer {
+    fn parser_name(&self) -> &'static str {
+        "jieba"
+    }
+    fn normalize_word(&self, word: &str) -> String {
+        if self.cfg.preserve_case {
+            word.to_owned()
+        } else {
+            word.chars().flat_map(char::to_lowercase).collect()
+        }
+    }
+    fn tokenize(&self, text: &str) -> Vec<String> {
+        self.positioned_tokens(text)
+            .0
+            .into_iter()
+            .map(|x| x.0)
+            .collect()
+    }
+    fn positioned_tokens(&self, text: &str) -> (Vec<(String, u64)>, u64) {
+        let mut words = Vec::new();
+        let n = self
+            .visit_indexed_chunks(&mut |sink| sink(text.as_bytes()), &mut |word, pos| {
+                words.push((word.to_owned(), pos));
+                Ok(())
+            })
+            .expect("valid UTF-8");
+        (words, n)
+    }
+    fn visit_raw_tokens(
+        &self,
+        text: &str,
+        visit: &mut dyn FnMut(&str) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        scan_jieba_spans(
+            &self.cfg,
+            &mut |sink| sink(text.as_bytes()),
+            ScanMode::Raw,
+            |word, _, _, _, _| Ok(visit(word)),
+        )
+        .expect("valid UTF-8")
+        .1
+    }
+    fn visit_positioned_tokens<'a>(
+        &self,
+        text: &'a str,
+        visit: &mut dyn FnMut(std::borrow::Cow<'a, str>, u64) -> Result<(), QueryError>,
+    ) -> Result<u64, QueryError> {
+        self.visit_indexed_chunks(&mut |sink| sink(text.as_bytes()), &mut |word, pos| {
+            visit(std::borrow::Cow::Owned(word.to_owned()), pos)
+        })
+    }
+    fn visit_indexed_chunks(
+        &self,
+        input: &mut ChunkSource<'_>,
+        visit: &mut TermVisitor<'_>,
+    ) -> Result<u64, QueryError> {
+        Ok(
+            scan_jieba_spans(&self.cfg, input, ScanMode::Index, |word, pos, _, _, _| {
+                visit(word, pos)?;
+                Ok(ControlFlow::Continue(()))
+            })?
+            .0,
+        )
+    }
 }
 
 impl Tokenizer for MixedTokenizer {
@@ -1079,7 +1346,7 @@ mod tests {
 
     #[test]
     fn positioned_visitors_abort_on_the_first_error() {
-        for parser in ["", "ngram", "mixed"] {
+        for parser in ["", "ngram", "mixed", "jieba"] {
             for collation_id in [None, Some(255)] {
                 let meta = crate::storage::schema::FulltextMeta {
                     parser: parser.to_owned(),
@@ -1102,7 +1369,7 @@ mod tests {
     #[test]
     fn fulltext_stream_chunks_preserve_tokens_and_offsets() {
         let input = "a AND naïve İSTANBUL alphabet alpha_beta 中文词 北京 ΑΒΓ𐐀";
-        for parser in ["", "ngram", "mixed"] {
+        for parser in ["", "ngram", "mixed", "jieba"] {
             for collation_id in [None, Some(45), Some(255)] {
                 let meta = crate::storage::schema::FulltextMeta {
                     parser: parser.into(),
@@ -1141,7 +1408,7 @@ mod tests {
     #[test]
     fn fulltext_mixed_streamed_offsets_agree_with_original_and_filtered_tokens() {
         let sample = "cafe\u{301}数据库 Rust42系统 a the X 检 査日本語 ABC9 i\u{307}stanbul \u{301}abc a\u{301}b";
-        for parser in ["", "ngram", "mixed"] {
+        for parser in ["", "ngram", "mixed", "jieba"] {
             for id in [None, Some(255), Some(46)] {
                 let meta = crate::storage::FulltextMeta {
                     parser: parser.into(),
@@ -1266,5 +1533,29 @@ mod tests {
     #[test]
     fn ngram_lowercases_ascii() {
         assert_eq!(ngram_tok(2).tokenize("AB"), vec!["ab"]);
+    }
+
+    #[test]
+    fn jieba_segments_industrial_chinese_and_codes() {
+        let tok = build_tokenizer("jieba", None);
+        let t1 = tok.tokenize("内六角圆柱头螺栓 M8×30 304不锈钢");
+        assert!(t1.contains(&"螺栓".to_string()), "got {t1:?}");
+        assert!(t1.contains(&"304".to_string()), "got {t1:?}");
+
+        let t2 = tok.tokenize("伺服电机驱动轴 SKF-6308 粤B12345 温升过快");
+        assert!(
+            t2.contains(&"轴".to_string()),
+            "single-char 轴 missing: {t2:?}"
+        );
+        assert!(t2.contains(&"skf".to_string()), "got {t2:?}");
+        assert!(t2.contains(&"6308".to_string()), "got {t2:?}");
+        assert!(t2.contains(&"b12345".to_string()), "got {t2:?}");
+        assert!(t2.contains(&"驱动".to_string()), "got {t2:?}");
+
+        let t3 = tok.tokenize("单独的 轴 字测试");
+        assert!(
+            t3.contains(&"轴".to_string()),
+            "standalone 轴 missing: {t3:?}"
+        );
     }
 }
