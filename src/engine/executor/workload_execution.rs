@@ -1409,19 +1409,22 @@ fn begin_with_cost(
     {
         return Ok(ExecutionGuard::idle());
     }
-    let externally_admitted = if session.workload_external {
-        session.workload_external = false;
-        session
+    // The adapter holds the lease for the entire command. A compiled attempt
+    // may decline or retry on a worker after its execution guard has dropped.
+    // Reuse the original ticket and deadline until the adapter releases them:
+    // requesting another slot here can wait forever on our own lease.
+    let externally_admitted = session.workload_external
+        && session
             .workload
             .as_ref()
-            .is_some_and(|execution| execution.sql == sql)
-    } else {
+            .is_some_and(|execution| execution.sql == sql);
+    if !externally_admitted {
+        session.workload_external = false;
         session.workload_spare = session
             .workload
             .take()
             .or_else(|| session.workload_spare.take());
-        false
-    };
+    }
     let prepared_here = if externally_admitted {
         None
     } else if known_cost.is_some() {
@@ -1445,8 +1448,6 @@ fn begin_with_cost(
         prepared_here.as_ref()
     };
     let ticket = execution.map(|execution| Arc::clone(&execution.ticket));
-    // An external adapter holds the permit until execution returns. Only
-    // admission originating here needs its own lease.
     let permit = ticket
         .as_ref()
         .filter(|_| !externally_admitted)
@@ -1516,6 +1517,11 @@ impl ExecutionGuard {
         if let Some(ticket) = &self.ticket {
             match result {
                 Ok(response) => wrap_response(response, ticket),
+                // Internal retries still owe one terminal event for the
+                // final attempt, which may itself be cancelled.
+                Err(error)
+                    if crate::storage::is_lock_would_block_error(error)
+                        || crate::storage::is_lock_wait_pending_error(error) => {}
                 Err(error) => ticket.finish(matches!(error.code(), 1317 | 3024)),
             }
         }
@@ -2044,6 +2050,19 @@ mod completion_tests {
             found_rows: None,
             cursor: Box::new(VecResultCursor::new(vec![vec![Value::Int(1)]])),
         })
+    }
+
+    #[test]
+    fn inline_retry_does_not_complete_a_subsequently_cancelled_statement() {
+        let before = workload::global().status(Priority::Low);
+        let mut guard = ExecutionGuard::idle();
+        guard.ticket = Some(Ticket::new(Priority::Low, false));
+        guard.finish(&mut Err(crate::storage::lock_would_block_error()));
+        guard.finish(&mut Err(crate::engine::cancel::interrupted_error()));
+        drop(guard);
+        let after = workload::global().status(Priority::Low);
+        assert_eq!(after.completed, before.completed);
+        assert_eq!(after.cancelled, before.cancelled + 1);
     }
 
     #[test]
