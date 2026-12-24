@@ -1813,7 +1813,7 @@ pub(super) fn execute_index_nested_loop_join_from_left_rows_inner(
                         Arc::clone(cached)
                     } else {
                         let (low, high) = bounds.clone();
-                        let mut new = db.range_index_bounds_entries_visible_with_handle(
+                        let new = db.range_index_bounds_entries_visible_with_handle(
                             &index_handle,
                             &right_table.schema,
                             right_index,
@@ -1821,16 +1821,6 @@ pub(super) fn execute_index_nested_loop_join_from_left_rows_inner(
                             high,
                             txn,
                         )?;
-                        let heap = db.cached_heap_handle(right_table.schema.id)?;
-                        let visible_mask = db.filter_visible_index_entries_mask_with_handle(
-                            &heap,
-                            &right_table.schema,
-                            right_index,
-                            &new,
-                            txn,
-                        )?;
-                        let mut visible_iter = visible_mask.into_iter();
-                        new.retain(|_| visible_iter.next().unwrap_or(false));
                         let arc = Arc::new(new);
                         let retained_bytes = arc
                             .capacity()
@@ -1906,11 +1896,13 @@ pub(super) fn execute_index_nested_loop_join_from_left_rows_inner(
                         Arc::clone(cached)
                     } else {
                         let (low, high) = bounds.clone();
-                        let new = db.range_index_bounds_with_handle(
+                        let new = db.join_index_row_ids_with_handle(
                             &index_handle,
+                            &right_table.schema,
                             right_index,
                             low,
                             high,
+                            txn,
                         )?;
                         let arc = Arc::new(new);
                         ids_cache.insert(
@@ -2181,6 +2173,7 @@ pub(super) fn inlj_probe_bloom_config() -> InljProbeBloomConfig {
 /// - `expected_entries` takes the larger of the inner row count and the leaf-page estimate, keeping FPR ≈ 1%
 pub(super) fn try_build_inlj_probe_bloom(
     db: &Arc<Database>,
+    txn: TxnView,
     right_table: &PlanTable,
     right_index: &IndexSchema,
     index_handle: &IndexHandle,
@@ -2233,28 +2226,26 @@ pub(super) fn try_build_inlj_probe_bloom(
         .max(outer_distinct_keys)
         .min(10_000_000);
 
-    let mut bloom = BloomFilter::new(expected_entries);
-    let mut inserted = 0usize;
-    let completed = db.for_each_index_leaf_key_prefix_with_handle(
-        index_handle,
-        eq_prefix_len,
-        cfg.max_build_pages,
-        |prefix: &[KeyPart]| {
-            // Hash the IndexKey prefix; the contains side hashes an outer key of
-            // the same length, so hashes agree (both use the derived Hash of [KeyPart]).
-            bloom.insert(prefix);
-            inserted += 1;
-        },
-    )?;
-    if !completed {
-        // Page cap hit mid-scan — the bloom is incomplete; drop it to avoid false negatives
+    // Retired keys can still match the snapshot but are absent from the leaves.
+    let bloom = db.try_physical_index_probe(&right_table.schema, right_index, txn, || {
+        let mut bloom = BloomFilter::new(expected_entries);
+        let mut inserted = 0usize;
+        let completed = db.for_each_index_leaf_key_prefix_with_handle(
+            index_handle,
+            eq_prefix_len,
+            cfg.max_build_pages,
+            |prefix: &[KeyPart]| {
+                // Hash the IndexKey prefix; the contains side hashes an outer key of
+                // the same length, so hashes agree (both use the derived Hash of [KeyPart]).
+                bloom.insert(prefix);
+                inserted += 1;
+            },
+        )?;
+        Ok((completed && inserted != 0).then_some(bloom))
+    })?;
+    let Some(bloom) = bloom.flatten() else {
         return Ok(None);
-    }
-    if inserted == 0 {
-        // An empty index could also be handled correctly, but the caller already has an
-        // unmatched path for empty entries; return None here and let the original path take unmatched_batched_inlj_rows naturally.
-        return Ok(None);
-    }
+    };
     INLJ_PROBE_BLOOM_BUILDS.fetch_add(1, Ordering::Relaxed);
     Ok(Some(bloom))
 }
@@ -2621,6 +2612,7 @@ pub(super) fn execute_batched_inlj_covering(
     // beyond max_build_pages / empty index. The caller then continues on the original path.
     let probe_bloom = try_build_inlj_probe_bloom(
         db,
+        txn,
         right_table,
         right_index,
         &index_handle,
@@ -4597,6 +4589,7 @@ pub(super) fn execute_batched_inlj_noncovering(
     // with semantics identical to running without this optimization.
     let probe_bloom = try_build_inlj_probe_bloom(
         db,
+        txn,
         right_table,
         right_index,
         &index_handle,

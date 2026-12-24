@@ -9,7 +9,10 @@ At RC and RR a plain SELECT uses a consistent snapshot and does not wait for ano
 transaction's row write lock. Older visible values are reconstructed from undo
 when necessary. UPDATE, DELETE, and locking reads check the current row after
 locking. Covering, full-text, spatial, vector, and ordinary index access all
-respect the same transaction visibility rules.
+respect the same transaction visibility rules. If a concurrent update moves an
+index key, a covering `IN` lookup or index join still matches the key owned
+by the visible row version. Reusing the old key on a different row does not
+change the match in an existing snapshot.
 
 ## Commit Visibility
 

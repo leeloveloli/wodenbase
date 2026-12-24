@@ -544,6 +544,7 @@ mod select;
 mod select_audit;
 mod sequence;
 mod show_memory;
+mod snapshot_index_reads;
 mod sort_group_contract;
 mod stats_estimation;
 mod stats_surface;
