@@ -212,6 +212,49 @@ fn rls_plan_identity_validation_preserves_alternating_parameter_signatures() {
     }
 }
 
+/// Admission plans a statement before its bindings are installed for
+/// execution, and execution then reuses that plan. Without the bindings the
+/// policy used to be compiled as a barrier in front of `id = ?`, turning every
+/// text-protocol primary-key lookup on a protected table into a full scan.
+#[test]
+fn rls_admission_keeps_index_access_for_numeric_literals() {
+    let (_dir, engine, mut root) = fixture();
+    for sql in [
+        "CREATE POLICY tenant ON secured USING (tenant_id=CAST(RLS_CONTEXT('tenant_id') AS UNSIGNED))",
+        "GRANT RLS_CONTEXT_ADMIN ON *.* TO alice",
+    ] {
+        engine.execute_with_session(&mut root, sql).unwrap();
+    }
+    let mut alice = user("alice", 2);
+    engine
+        .execute_with_session(&mut alice, "SET RLS CONTEXT 'tenant_id'='1'")
+        .unwrap();
+    let mut plan = |sql: &str| {
+        let admitted = engine
+            .prepare_execution(&mut alice, sql, None, &[])
+            .unwrap()
+            .unwrap();
+        let memo = admitted.select.as_ref().expect("admission compiles a plan");
+        let plan = format!("{:?}", memo.compiled.physical);
+        drop(admitted);
+        (plan, rows(&engine, &mut alice, sql))
+    };
+
+    let (numeric, visible) = plan("SELECT payload FROM secured WHERE id=1");
+    assert!(!numeric.contains("SeqScan"), "{numeric}");
+    assert!(!numeric.contains("Case {"), "{numeric}");
+    assert_eq!(visible, vec![vec![Value::String("one".into())]]);
+    // The same shape reuses the plan and still applies the policy.
+    let (_, hidden) = plan("SELECT payload FROM secured WHERE id=2");
+    assert!(hidden.is_empty());
+
+    // Comparing a number with text can raise a diagnostic for a hidden row,
+    // so that shape must keep the policy in front of the user predicate.
+    let (text, visible) = plan("SELECT payload FROM secured WHERE id='1'");
+    assert!(text.contains("Case {"), "{text}");
+    assert_eq!(visible, vec![vec![Value::String("one".into())]]);
+}
+
 #[test]
 fn rls_plan_identity_validation_matches_session_signature_invalidation() {
     let (_dir, engine, session) = fixture();

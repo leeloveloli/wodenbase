@@ -1532,7 +1532,7 @@ fn leakproof_for(table: &TableSchema, expr: &Expr) -> bool {
                 | Value::DecimalWide(..)
                 | Value::Null
         ),
-        Expr::Placeholder(index) => crate::engine::params::with_current_param(*index, |value| {
+        Expr::Placeholder(index) => crate::planner::with_planning_param(*index, |value| {
             matches!(
                 value,
                 Some(
