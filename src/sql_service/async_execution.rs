@@ -284,11 +284,19 @@ pub(super) async fn run<E: QueryEngine>(
         let stage_items = items.clone();
         let (next, result) = job(batch, &session, move |batch| {
             let ctx = batch.owned.ctx.as_mut().unwrap();
-            ctx.workload_external = prepared.is_some(); ctx.workload = prepared;
+            ctx.workload_external = prepared.is_some();
+            ctx.workload = prepared;
             crate::mysql::connection_manager::record_statement();
             stage_state.executed.fetch_add(1, Ordering::Relaxed); batch.started = true;
-            let response = stage_state.engine.execute_parsed_with_params(ctx, &stage_items[index].sql, statement, params, Arc::from(stage_items[index].sql.as_str()))?;
-            drop(permit); ctx.workload_spare = ctx.workload.take(); ctx.workload_external = false;
+            let sql = stage_items[index].sql.as_str();
+            let response = stage_state.engine.execute_parsed_with_params(
+                ctx, sql, statement, params, Arc::from(sql),
+            );
+            // Clear command-scoped admission on errors as well as success.
+            drop(permit);
+            ctx.workload_spare = ctx.workload.take();
+            ctx.workload_external = false;
+            let response = response?;
             let insert = api::take_statement_ok_insert_id().unwrap_or(ctx.statement_insert_id);
             let meta = json!({"last_insert_id":insert.to_string(),"matched_rows":api::take_statement_matched_rows().map(|v|v.to_string()),"info":api::take_statement_info()});
             Ok((response, meta))

@@ -47,6 +47,40 @@ fn result_rows(response: QueryResponse) -> Vec<Vec<Value>> {
 }
 
 #[test]
+fn prepared_upsert_fallback_reuses_external_admission_and_executes_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE t(id INT PRIMARY KEY, v INT)")
+        .unwrap();
+    engine.execute("INSERT INTO t VALUES (1, 10)").unwrap();
+    let mut session = SessionContext::default();
+    let sql = "INSERT INTO t VALUES (?, ?) ON DUPLICATE KEY UPDATE v = v + VALUES(v)";
+    let params = [Value::Int(1), Value::Int(3)];
+    let parsed = engine
+        .prepare_cached(&mut session, sql, params.len())
+        .unwrap();
+    let admission = engine
+        .prepare_execution(&mut session, sql, Some(&parsed), &params)
+        .unwrap()
+        .unwrap();
+    let permit = admission.ticket.acquire_sync(|| Ok(())).unwrap().unwrap();
+    session.workload = Some(Arc::clone(&admission));
+    session.workload_external = true;
+    let mut state = PreparedDmlState::default();
+    assert!(fast(&engine, &mut session, &mut state, &parsed, sql, &params).is_none());
+    // Fail before entering a second admission wait on single-slot hosts.
+    assert!(session.workload_external);
+    legacy(&engine, &mut session, &parsed, sql, &params).unwrap();
+    assert!(Arc::ptr_eq(session.workload.as_ref().unwrap(), &admission));
+    drop(permit);
+    assert_eq!(
+        result_rows(engine.execute("SELECT v FROM t WHERE id=1").unwrap()),
+        vec![vec![Value::Int(13)]]
+    );
+}
+
+#[test]
 fn prepared_range_delete_compiled_predicate_rebinds_types_and_restores_indexes() {
     std::fs::create_dir_all("/tmp/mydb").unwrap();
     let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
