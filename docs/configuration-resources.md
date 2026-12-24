@@ -223,6 +223,13 @@ necessary fallbacks, and pre-commit fsync overhead. `strict` mode provides the
 full commit crash-recovery guarantee; `relaxed`/`memory` still inherit their
 respective weaker durability semantics.
 
+`durability=strict` rejects `WB_WAL_SYNC_METHOD=nosync` at startup and rejects
+`SET GLOBAL wb_wal_sync_method='nosync'` at runtime. A rejected setting leaves
+the active sync method unchanged. Because the method is process-wide, nosync is
+also rejected through a relaxed handle while another strict database is open.
+Use `relaxed` or `memory` explicitly when
+synchronization is not required; `durability` is a startup-only setting.
+
 On macOS, the default WAL sync method is `fsync`, including in `strict` mode.
 It protects against process crashes but does not force the device write cache
 to stable media on power loss. Set `WB_WAL_SYNC_METHOD=fullfsync` (or

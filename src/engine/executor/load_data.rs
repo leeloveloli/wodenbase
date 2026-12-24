@@ -4984,7 +4984,7 @@ impl CompiledLoadRowProgram {
                     }
                 }
                 CoercionOp::Date => {
-                    let days = crate::storage::parse_date_to_days_bytes(field)?;
+                    let days = parse_load_date_field(field)?;
                     if self.indexed_columns[field_idx] {
                         index_value_scratch[field_idx] = Value::Date(days);
                     }
@@ -5455,6 +5455,38 @@ fn unescape_field(field: &[u8]) -> Vec<u8> {
     out
 }
 
+// LOAD fields are character inputs, even in the direct binary-payload path.
+// Keep the canonical ASCII fast path; compact text must use character field
+// widths rather than the numeric parser's implicit leading zero padding.
+#[inline]
+fn parse_load_date_field(field: &[u8]) -> Result<i32, QueryError> {
+    if field.get(4) == Some(&b'-') && field.get(7) == Some(&b'-') {
+        return crate::storage::parse_date_to_days_bytes(field);
+    }
+    let text = load_utf8(field)?;
+    let trimmed = text.trim();
+    let unsigned = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    let integer = unsigned
+        .split_once('.')
+        .map_or(unsigned, |(digits, _)| digits);
+    if !integer.is_empty()
+        && integer.bytes().all(|b| b.is_ascii_digit())
+        && unsigned.bytes().any(|b| matches!(b, b'1'..=b'9'))
+    {
+        let parts =
+            crate::util::temporal::parse_compact_datetime_string(trimmed).ok_or_else(|| {
+                error(
+                    crate::error::catalog::ER_TRUNCATED_WRONG_VALUE,
+                    format!("incorrect date value: '{text}'"),
+                )
+            })?;
+        return crate::storage::parse_date_to_days_bytes(
+            format!("{:04}-{:02}-{:02}", parts.year, parts.month, parts.day).as_bytes(),
+        );
+    }
+    crate::storage::parse_date_to_days_bytes(field)
+}
+
 /// Coerce a field from a borrowed byte slice, avoiding allocation for int fast paths.
 #[inline]
 fn coerce_field_borrowed(field_bytes: &[u8], op: &CoercionOp) -> Result<Value, QueryError> {
@@ -5550,7 +5582,7 @@ fn coerce_field_borrowed_strict(field_bytes: &[u8], op: &CoercionOp) -> Result<V
             // run on each cell. profile-p2-fix3 attributed ~7% of
             // worker CPU to that trim alone on sf=1 lineitem (three
             // DATE columns × 6M rows).
-            crate::storage::parse_date_to_days_bytes(field_bytes).map(Value::Date)
+            parse_load_date_field(field_bytes).map(Value::Date)
         }
         CoercionOp::Time => match std::str::from_utf8(field_bytes) {
             Ok(s) => crate::storage::parse_time_to_micros(s).map(Value::Time),
