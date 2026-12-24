@@ -364,8 +364,23 @@ and offset stay above the joins to handle multiple matches. An unused
 right input can be removed when ordinary equality covers a complete
 unique key or a full set of grouping columns with compatible comparison
 semantics. Later join conditions count as uses. Ordering, distinct output,
-window functions, locking reads and filters on the nullable side prevent
-this rewrite. Without `ORDER BY`, the selected rows can vary across plans.
+window functions and locking reads prevent this rewrite. Without `ORDER BY`,
+the selected rows can vary across plans.
+
+A filter on a nullable lookup normally prevents early pagination. One
+exception is an indexed self-join that selects the rows holding a group
+minimum or maximum. For one grouping column and an integer extremum, a
+B-tree starting with those two columns can support an anti join against
+the unfiltered table. The candidate must have non-NULL keys and no strictly
+better row in its group. Ties survive. A null-rejecting filter on one
+unique lookup can be checked inside the driver before counting rows.
+The outer lookup, predicate and page window remain in place.
+
+A string column compared for equality with an integer may cause conversion
+warnings. For that case the executor first checks the column in the statement
+snapshot and falls back on unsafe values. Plain `EXPLAIN` does not scan data
+and shows the conservative plan. Use `EXPLAIN ANALYZE` to see the selected
+operators and client timing to include the column check.
 
 If a B-tree, a KNN scan, or an existing Sort already provides the full
 required order, the planner eliminates the redundant Sort. When only a partial

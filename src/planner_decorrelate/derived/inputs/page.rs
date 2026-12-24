@@ -2,8 +2,10 @@
 //! Each driver row contributes at least one result, even when a lookup
 //! has no match. Keep the outer window because a lookup may fan out.
 
+mod extreme;
 use super::*;
 use crate::parser::{LimitValue, Literal, TableRef};
+use crate::storage::TxnView;
 use crate::storage::{DataTypeKind, ParamTarget as Domain};
 use crate::types::Value;
 
@@ -372,7 +374,14 @@ pub(super) fn join_scope(db: &Database, inner: &Select) -> Option<Scope> {
     Some(scope)
 }
 
-fn page_driver(db: &Database, outer: &Select) -> Option<(Select, Vec<bool>)> {
+struct PageDriver {
+    inner: Select,
+    removable: Vec<bool>,
+    retain_filter: bool,
+    numeric_guard: Option<String>,
+}
+
+fn page_driver(db: &Database, outer: &Select) -> Option<PageDriver> {
     let inner = outer.derived.as_ref()?.as_select()?;
     if !ordinary(outer)
         || !ordinary(inner)
@@ -380,7 +389,10 @@ fn page_driver(db: &Database, outer: &Select) -> Option<(Select, Vec<bool>)> {
         || !inner.group_by.is_empty()
         || inner.limit.is_some()
         || inner.offset.is_some()
-        || !outer.joins.iter().all(|j| j.join_type == JoinType::Left)
+        || !outer
+            .joins
+            .iter()
+            .all(|j| matches!(j.join_type, JoinType::Left | JoinType::Inner))
         || !inner
             .joins
             .iter()
@@ -415,15 +427,21 @@ fn page_driver(db: &Database, outer: &Select) -> Option<(Select, Vec<bool>)> {
         .filter_map(|(name, expr)| Some((name.clone(), domain(&scope, expr)?)))
         .collect();
     let mut outer_scope = Scope::from([(alias.clone(), outputs)]);
+    let retain_filter = outer.joins.iter().any(|j| j.join_type == JoinType::Inner);
     if let Some(filter) = &outer.selection {
-        if visit::any_expr(filter, |node| matches!(node, Expr::Identifier(_)))
-            || !safe_filter(&outer_scope, filter)
-        {
+        if visit::any_expr(filter, |node| matches!(node, Expr::Identifier(_))) {
             return None;
         }
-        let moved = rewrite_for_pushdown(filter, &alias, &map)?;
-        inner.selection =
-            combine_conjuncts(inner.selection.take().into_iter().chain([moved]).collect());
+        if !retain_filter {
+            if !safe_filter(&outer_scope, filter) {
+                return None;
+            }
+            let moved = rewrite_for_pushdown(filter, &alias, &map)?;
+            inner.selection =
+                combine_conjuncts(inner.selection.take().into_iter().chain([moved]).collect());
+        } else {
+            mark(&mut required, filter);
+        }
     }
     let mut removable = Vec::with_capacity(outer.joins.len());
     for join in &outer.joins {
@@ -438,11 +456,17 @@ fn page_driver(db: &Database, outer: &Select) -> Option<(Select, Vec<bool>)> {
         }
         removable.push(covered(&outer_scope, &name, &input.keys, on));
     }
+    let numeric_guard = if retain_filter {
+        extreme::rewrite(db, outer, &outer_scope, &removable, &mut inner)?
+    } else {
+        None
+    };
     // Walk backwards so later ON clauses keep their dependencies. Only
     // ordinary '=' over a complete, compatible key proves at most one match.
     for (join, remove) in outer.joins.iter().zip(&mut removable).rev() {
         let name = join.table.optimizer_hint_name().to_ascii_lowercase();
-        *remove &= required.bare.is_empty()
+        *remove &= join.join_type == JoinType::Left
+            && required.bare.is_empty()
             && !required.all.contains(&name)
             && !required.qualified.contains_key(&name);
         if !*remove {
@@ -454,41 +478,69 @@ fn page_driver(db: &Database, outer: &Select) -> Option<(Select, Vec<bool>)> {
     }
     // Rebind the moved filter before changing anything in the caller.
     planner::validate_select_column_references(db, &inner).ok()?;
-    Some((inner, removable))
+    Some(PageDriver {
+        inner,
+        removable,
+        retain_filter,
+        numeric_guard,
+    })
 }
 
-pub(crate) fn bound_left_join_driver(db: &Database, select: &mut Select) {
+pub(crate) fn bound_left_join_driver(
+    db: &Database,
+    select: &mut Select,
+    txn: Option<TxnView>,
+) -> Result<(), crate::types::QueryError> {
     if select.limit.is_none()
         || select.joins.is_empty()
         || select.derived.is_none()
         || !planner::decorrelate_enabled_external()
     {
-        return;
+        return Ok(());
     }
     let Some(limit) = planner::limit_usize(select.limit.as_ref()) else {
-        return;
+        return Ok(());
     };
     let offset = match &select.offset {
         None => 0,
         Some(v) => match planner::limit_usize(Some(v)) {
             Some(n) => n,
-            None => return,
+            None => return Ok(()),
         },
     };
     let Some(rows) = limit.checked_add(offset) else {
-        return;
+        return Ok(());
     };
     if limit == 0 || rows > crate::engine::executor::vec::batch::DEFAULT_BATCH_ROWS {
-        return;
+        return Ok(());
     }
-    let Some((mut inner, removable)) = page_driver(db, select) else {
-        return;
+    let Some(PageDriver {
+        mut inner,
+        removable,
+        retain_filter,
+        numeric_guard,
+    }) = page_driver(db, select)
+    else {
+        return Ok(());
     };
+    if let Some(name) = numeric_guard {
+        // Plain EXPLAIN must never read table data to choose a plan.
+        let Some(view) = txn else { return Ok(()) };
+        let Some(schema) = grouped::schema(db, &inner.from[0]) else {
+            return Ok(());
+        };
+        if !extreme::clean_numeric_column(db, view, &schema, &name)? {
+            return Ok(());
+        }
+    }
     inner.limit = Some(LimitValue::Rows(rows));
     let mut mask = removable.into_iter();
     select.joins.retain(|_| mask.next() == Some(false));
-    select.selection = None;
+    if !retain_filter {
+        select.selection = None;
+    }
     select.derived = Some(SubQuery::Select(Box::new(inner)));
+    Ok(())
 }
 
 // A grouped producer can have unrelated optional lookups on either side.

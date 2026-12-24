@@ -4066,7 +4066,7 @@ fn execute_select_inner(
     // Derive the row bound from this execution's bindings and read schema.
     // A template must never retain the first execution's offset or keys.
     if !txn.dirty_read {
-        crate::planner_decorrelate::derived::bound_left_join_driver(db, &mut stmt);
+        crate::planner_decorrelate::derived::bound_left_join_driver(db, &mut stmt, Some(txn))?;
     }
     // Derived sources are planned by the materialization route below. Each
     // executable physical plan validates its own intermediate cardinalities.
