@@ -164,3 +164,41 @@ fn snapshot_batched_join_retired_prefix() {
         },
     );
 }
+
+#[test]
+fn snapshot_partition_local_keys_survive_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute(
+            "CREATE TABLE part_items(id INT PRIMARY KEY, s INT, KEY k(s,id)) \
+         PARTITION BY RANGE(id) (PARTITION p0 VALUES LESS THAN(10), \
+         PARTITION p1 VALUES LESS THAN(20))",
+        )
+        .unwrap();
+    engine
+        .execute("INSERT INTO part_items VALUES (1,1),(11,1)")
+        .unwrap();
+    let sql = "SELECT id,s FROM part_items FORCE INDEX(k) WHERE s IN (0,1) AND id=11";
+    let mut rr = snapshot(&engine, sql, "Index multi lookup");
+    let original = vec![vec![Value::Int(11), Value::Int(1)]];
+    assert_eq!(read(&engine, &mut rr, sql), original);
+    // Both partitions start with the same physical row ID.
+    for id in [11, 1] {
+        engine
+            .execute(&format!("UPDATE part_items SET s=0 WHERE id={id}"))
+            .unwrap();
+        assert_eq!(read(&engine, &mut rr, sql), original);
+        assert_eq!(
+            read(
+                &engine,
+                &mut rr,
+                "SELECT id,s FROM part_items FORCE INDEX(k) WHERE s IN (0,1) ORDER BY id"
+            ),
+            vec![
+                vec![Value::Int(1), Value::Int(1)],
+                vec![Value::Int(11), Value::Int(1)]
+            ]
+        );
+    }
+}
