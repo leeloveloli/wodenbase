@@ -217,6 +217,7 @@ fn expression_column_source_for_expr(
         source.decimals = Some(31);
     }
     if matches!(expr, Expr::Function { name, .. } if name.eq_ignore_ascii_case("GROUP_CONCAT")) {
+        source.group_concat = true;
         let max_len = self::aggregate::group_concat_max_len().min(u32::MAX as usize) as u32;
         source.length = Some(if max_len <= 512 {
             let max_bytes_per_character = source

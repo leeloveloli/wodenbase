@@ -3247,7 +3247,7 @@ pub fn column_definition_packet_full_into_with_fallback(
     } else {
         default_flags & !NUM_FLAG
     };
-    let flags = if computed_lob {
+    let flags = if computed_lob || source.group_concat {
         source.flags
     } else {
         let type_flags = if matches!(

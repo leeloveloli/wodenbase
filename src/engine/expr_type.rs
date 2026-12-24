@@ -810,6 +810,17 @@ impl ExprType {
             } => {
                 source.flags |= BINARY_FLAG;
                 source.wire_type = Some(match self.json_opaque_type {
+                    _ if source.group_concat
+                        && source.decimals == Some(31)
+                        && matches!(
+                            self.kind,
+                            ExprTypeKind::String {
+                                kind: StringKind::Blob
+                            }
+                        ) =>
+                    {
+                        crate::mysql::protocol::MYSQL_TYPE_LONG_BLOB
+                    }
                     Some(254) => 254,
                     Some(252) => 252,
                     _ if matches!(
@@ -2122,24 +2133,23 @@ pub(crate) fn aggregate_result_type(
                 },
                 true,
             );
-            let protocol_octets = if binary {
-                context.group_concat_max_len
+            // A long text aggregate stores the input charset's byte
+            // extent. ColumnDefinition41 applies the result charset width
+            // exactly once, including when it differs from the input.
+            let width = if binary {
+                1
             } else if context.group_concat_max_len <= 512 {
-                context
-                    .group_concat_max_len
-                    .saturating_mul(u64::from(context.connection_mbmaxlen))
+                context.connection_mbmaxlen
             } else {
-                // MySQL's BLOB-family GROUP_CONCAT metadata expands the byte
-                // cap by mbmaxlen three times (utf8mb4: 64x, utf8mb3: 27x,
-                // gbk: 8x). This is observable in ColumnDefinition41 and is
-                // distinct from the actual execution truncation cap.
-                let mbmax = u64::from(context.connection_mbmaxlen);
-                context
-                    .group_concat_max_len
-                    .saturating_mul(mbmax)
-                    .saturating_mul(mbmax)
-                    .saturating_mul(mbmax)
+                argument
+                    .and_then(|arg| arg.collation_id)
+                    .and_then(crate::charset::resolve_collation_id)
+                    .and_then(|c| crate::charset::resolve_charset(c.charset).ok())
+                    .map_or(context.connection_mbmaxlen, |cs| cs.max_len)
             };
+            let protocol_octets = context
+                .group_concat_max_len
+                .saturating_mul(u64::from(width));
             result.max_octets = Some(protocol_octets.min(u64::from(u32::MAX)) as u32);
             result.collation_id = Some(if binary {
                 63
@@ -4507,7 +4517,7 @@ mod tests {
         context.group_concat_max_len = 1024;
         assert_eq!(
             aggregate_result_type("GROUP_CONCAT", None, &context).max_octets,
-            Some(65_536)
+            Some(4096)
         );
         context.connection_mbmaxlen = 1;
         assert_eq!(

@@ -197,12 +197,13 @@ fn required_lookup<'a>(
     alias: &str,
     filter: &Expr,
     covered_keys: &[bool],
+    consumed: Option<usize>,
 ) -> Option<(&'a Join, Option<String>)> {
     let mut joins = outer
         .joins
         .iter()
         .enumerate()
-        .filter(|(_, j)| j.join_type == JoinType::Inner);
+        .filter(|(idx, j)| j.join_type == JoinType::Inner && Some(*idx) != consumed);
     let (idx, join) = joins.next()?;
     if joins.next().is_some() || !covered_keys[idx] || join.derived.is_some() {
         return None;
@@ -232,11 +233,16 @@ fn required_lookup<'a>(
         }
         let Expr::Binary {
             left,
-            op: BinaryOp::Eq,
+            op: BinaryOp::Eq | BinaryOp::NotEq,
             right,
         } = term
         else {
             return None;
+        };
+        let (left, right) = if field(left).is_some() {
+            (left, right)
+        } else {
+            (right, left)
         };
         let (owner, col) = field(left)?;
         if owner != alias
@@ -245,7 +251,7 @@ fn required_lookup<'a>(
                 Some(Domain::CollatedCharString { .. } | Domain::CollatedString { .. })
             )
             || !matches!(literal(right), Some(Domain::Int))
-            || check.is_some()
+            || check.as_ref().is_some_and(|prior| prior != &col)
         {
             return None;
         }
@@ -296,18 +302,167 @@ impl Proof {
     }
 }
 
+// A single monotone extremum comparison over a complete group is
+// existential. The same comparison on the latest row would be incorrect.
+// Consume the group only when no projection, other predicate or later
+// lookup needs it. Each witness must see the original unfiltered table.
+pub(super) fn membership(
+    db: &Database,
+    outer: &Select,
+    required: &Required,
+    covered: &[bool],
+    idx: usize,
+) -> Option<(Join, Expr)> {
+    let join = outer.joins.get(idx)?;
+    let group = join.derived.as_ref()?.as_select()?;
+    let [group_key] = group.group_by.as_slice() else {
+        return None;
+    };
+    let alias = join.table.optimizer_hint_name().to_ascii_lowercase();
+    if !covered[idx]
+        || group.selection.is_some()
+        || group.inlined_cte
+        || !required.bare.is_empty()
+        || required.all.contains(&alias)
+        || required.qualified.contains_key(&alias)
+    {
+        return None;
+    }
+    let mut deps = Required::default();
+    for j in &outer.joins[idx + 1..] {
+        mark(&mut deps, j.condition.as_ref()?);
+    }
+    if deps.qualified.contains_key(&alias) || !deps.bare.is_empty() {
+        return None;
+    }
+    let Expr::Binary {
+        left,
+        op: BinaryOp::Eq,
+        right,
+    } = join.condition.as_ref()?
+    else {
+        return None;
+    };
+    let (key, driver) = if field(left)?.0 == alias {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    if !field(driver)?
+        .0
+        .eq_ignore_ascii_case(outer.from[0].optimizer_hint_name())
+    {
+        return None;
+    }
+    let key_name = direct_column_name(group_key)?;
+    // grouped_source already proved that all names are unique, and
+    // every output is a grouping column or a direct extremum.
+    let output_expr = |name: &str| {
+        group.projection.iter().find_map(|item| {
+            let SelectItem::Expr { expr, .. } = item else {
+                return None;
+            };
+            (output_name(item)?.as_str() == name).then_some(expr)
+        })
+    };
+    if direct_column_name(output_expr(&field(key)?.1)?)? != key_name {
+        return None;
+    }
+    let base = &group.from[0];
+    let schema = grouped::schema(db, base)?;
+    if !schema.iter_queryable_indexes().any(|i| {
+        i.predicate.is_none()
+            && !i.has_expression_parts()
+            && !i.has_prefix_columns()
+            && !i.has_multi_valued_parts()
+            && i.columns
+                .first()
+                .is_some_and(|c| c.eq_ignore_ascii_case(&key_name))
+    }) {
+        return None;
+    }
+    let mut terms = vec![];
+    collect_expr_conjuncts(outer.selection.as_ref()?, &mut terms);
+    let mut remaining = vec![];
+    let mut witness = None;
+    for term in terms {
+        let mut refs = Required::default();
+        mark(&mut refs, term);
+        if !refs.qualified.contains_key(&alias) {
+            remaining.push(term.clone());
+            continue;
+        }
+        let Expr::Binary { left, op, right } = term else {
+            return None;
+        };
+        let (output, op, bound) = if field(left).is_some() {
+            (left, *op, right)
+        } else {
+            (right, crate::parser::boolean::flip_cmp(*op), left)
+        };
+        if witness.is_some() || !matches!(literal(bound), Some(Domain::Int)) {
+            return None;
+        }
+        let Expr::Function {
+            name,
+            args,
+            distinct: false,
+        } = output_expr(&field(output)?.1)?
+        else {
+            return None;
+        };
+        if !(name.eq_ignore_ascii_case("MAX") && matches!(op, BinaryOp::Gt | BinaryOp::GtEq)
+            || name.eq_ignore_ascii_case("MIN") && matches!(op, BinaryOp::Lt | BinaryOp::LtEq))
+        {
+            return None;
+        }
+        let [arg] = args.as_slice() else { return None };
+        let metric = direct_column_name(arg)?;
+        if !schema.live_column(&metric)?.data_type.is_integer() {
+            return None;
+        }
+        witness = Some(Expr::Binary {
+            left: Box::new(column(&alias, &metric)),
+            op,
+            right: bound.clone(),
+        });
+    }
+    let mut semi = join.clone();
+    semi.table = base.clone();
+    semi.table.alias = Some(alias.clone());
+    semi.derived = None;
+    semi.join_type = JoinType::Semi;
+    semi.condition = combine_conjuncts(vec![
+        Expr::Binary {
+            left: driver.clone(),
+            op: BinaryOp::Eq,
+            right: Box::new(column(&alias, &key_name)),
+        },
+        witness?,
+    ]);
+    Some((semi, combine_conjuncts(remaining)?))
+}
+
 pub(super) fn rewrite(
     db: &Database,
     outer: &Select,
     scope: &Scope,
     covered_keys: &[bool],
     inner: &mut Select,
+    membership: Option<(usize, Join)>,
+    filter: &Expr,
 ) -> Option<Proof> {
     let alias = outer.from[0].optimizer_hint_name().to_ascii_lowercase();
-    let filter = outer.selection.as_ref()?;
     let base = driver_table(inner)?.clone();
     let (anti, key, rank) = witness(db, inner, &base, &alias)?;
-    let (lookup, check) = required_lookup(outer, scope, &alias, filter, covered_keys)?;
+    let (lookup, check) = required_lookup(
+        outer,
+        scope,
+        &alias,
+        filter,
+        covered_keys,
+        membership.as_ref().map(|(i, _)| *i),
+    )?;
     let row = inner.from[0].optimizer_hint_name();
     for item in &mut inner.projection {
         let SelectItem::Expr { expr, alias: label } = item else {
@@ -339,6 +494,16 @@ pub(super) fn rewrite(
         return None;
     }
     inner.joins.push(lookup.clone());
+    if let Some((_, semi)) = membership {
+        if semi
+            .table
+            .optimizer_hint_name()
+            .eq_ignore_ascii_case(anti.table.optimizer_hint_name())
+        {
+            return None;
+        }
+        inner.joins.push(semi);
+    }
     inner.joins.push(anti);
     // Ordinary equality with the grouped output would reject both NULL
     // grouping keys and NULL extrema. Strict inequality keeps every tie.

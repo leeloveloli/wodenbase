@@ -11340,10 +11340,14 @@ pub(crate) fn try_plan_cte_scan(table: &TableRef) -> Option<PhysicalPlan> {
     // materialisation) it carries the CTE body plan's estimated row count so
     // the CteScan does not collapse to rows=0.
     let estimated_rows = cte.estimated_rows;
+    let mut columns = cte.columns.clone();
+    for column in &mut columns {
+        column.source.materialize_aggregate_field();
+    }
     Some(PhysicalPlan::CteScan {
         name: table.name.clone(),
         alias: table.alias.clone(),
-        columns: cte.columns.clone(),
+        columns,
         filter: None,
         estimated_rows,
         cost: crate::engine::cbo::Cost::scalar(estimated_rows),
@@ -11397,6 +11401,138 @@ fn cte_scan_selectivity(
         }
         _ => measured_cte_selectivity(stats, columns, predicate).unwrap_or(1.0),
     }
+}
+
+// Keep a measured mixed-domain estimate when the same scan also has
+// range predicates. A synthetic relation has no min/max of its own; use
+// the field origin for calendar ranges and the normal prior otherwise.
+fn projected_cte_selectivity(
+    db: &Database,
+    columns: &[Column],
+    predicate: &Expr,
+    synthetic: &TableSchema,
+    rows: f64,
+) -> Option<f64> {
+    if !matches!(
+        predicate,
+        Expr::Binary {
+            op: BinaryOp::And,
+            ..
+        }
+    ) {
+        return mixed_numeric_cte_selectivity(db, columns, predicate);
+    }
+    let terms = expr_conjuncts(predicate);
+    let (first, mut selectivity) = terms
+        .iter()
+        .enumerate()
+        .find_map(|(i, t)| mixed_numeric_cte_selectivity(db, columns, t).map(|sel| (i, sel)))?;
+    for (idx, term) in terms.into_iter().enumerate() {
+        if idx == first {
+            continue;
+        }
+        selectivity *= mixed_numeric_cte_selectivity(db, columns, term)
+            .or_else(|| cte_temporal_selectivity(db, columns, term))
+            .unwrap_or_else(|| estimate_filter_rows(synthetic, term, rows) / rows);
+    }
+    Some(selectivity.clamp(0.0, 1.0))
+}
+
+fn cte_origin(db: &Database, field: &Column) -> Option<Arc<TableSchema>> {
+    let origin = &field.source;
+    if origin.org_table.is_empty() || origin.org_name.is_empty() {
+        return None;
+    }
+    let table = if origin.schema.is_empty() {
+        db.table(&origin.org_table)
+    } else {
+        db.table(&format!("{}.{}", origin.schema, origin.org_table))
+    }
+    .ok()?;
+    (!table.system && !table.row_security.enabled && table.stats.row_count > 0).then_some(table)
+}
+
+fn cte_temporal_selectivity(db: &Database, columns: &[Column], predicate: &Expr) -> Option<f64> {
+    let Expr::Binary { left, op, right } = predicate else {
+        return None;
+    };
+    if !matches!(
+        op,
+        BinaryOp::Gt | BinaryOp::GtEq | BinaryOp::Lt | BinaryOp::LtEq
+    ) {
+        return None;
+    }
+    let (idx, op, bound) = if let Some(i) = cte_col_index(left, columns) {
+        (i, *op, right)
+    } else {
+        (cte_col_index(right, columns)?, flip_cmp(*op), left)
+    };
+    let field = columns.get(idx)?;
+    if field.column_type != ColumnType::DateTime {
+        return None;
+    }
+    let bound = Value::DateTime(index_bounds::typed_calendar_second(bound)?);
+    let table = cte_origin(db, field)?;
+    let rows = table.stats.row_count as f64;
+    Some(estimate_column_predicate_rows(&table, &field.source.org_name, op, &bound, rows) / rows)
+}
+
+/// A derived field has no histogram of its own. For a direct text field
+/// compared with an integer, use the original frequency distribution as
+/// a prior. Distinct spellings can share one numeric value (including the
+/// empty string). This is cost evidence only, never a constraint or proof.
+fn mixed_numeric_cte_selectivity(
+    db: &Database,
+    columns: &[Column],
+    predicate: &Expr,
+) -> Option<f64> {
+    let Expr::Binary { left, op, right } = predicate else {
+        return None;
+    };
+    if !matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
+        return None;
+    }
+    let (idx, bound) = if let Some(i) = cte_col_index(left, columns) {
+        (i, right)
+    } else {
+        (cte_col_index(right, columns)?, left)
+    };
+    let field = &columns[idx];
+    if field.column_type != ColumnType::VarString
+        || !matches!(
+            bound.as_ref(),
+            Expr::Literal(crate::parser::Literal::Int(_) | crate::parser::Literal::UInt(_))
+                | Expr::BoundValue(Value::Int(_) | Value::UInt(_))
+                | Expr::Placeholder(_)
+        )
+    {
+        return None;
+    }
+    let target = match expr_literal_value(bound)? {
+        Value::Int(v) => v as f64,
+        Value::UInt(v) => v as f64,
+        _ => return None,
+    };
+    let table = cte_origin(db, field)?;
+    let stats = table
+        .stats
+        .columns
+        .get(&field.source.org_name.to_ascii_lowercase())?;
+    if !stats.frequency.complete
+        || stats.frequency.source == crate::storage::FrequencySource::LowerBound
+    {
+        return None;
+    }
+    let mut hits = 0u64;
+    for freq in &stats.top_values {
+        let text = crate::types::value_str(&freq.value)?;
+        if (crate::util::decimal::parse_lenient_f64(text).value == target) == (*op == BinaryOp::Eq)
+        {
+            hits = hits.saturating_add(freq.count);
+        }
+    }
+    // A historical or sampled absence does not prove an empty result.
+    (hits > 0).then(|| (hits as f64 / table.stats.row_count as f64).min(1.0))
 }
 
 /// An absent or capped distinct count carries no evidence about an equality.
@@ -13694,14 +13830,19 @@ fn choose_scan_for_source(
                 // Use a measured NDV only when it describes the predicate.
                 // A blanket floor for large spools turns selective lookups
                 // into full hash builds, especially across LIMIT barriers.
-                let output_rows = crate::engine::executor::cte::lookup_cte(name)
-                    .and_then(|cte| {
-                        cte.stats
-                            .as_ref()
-                            .and_then(|stats| measured_cte_selectivity(stats, columns, &predicate))
-                    })
-                    .map(|sel| (total_rows * sel).max(1.0))
-                    .unwrap_or_else(|| estimate_filter_rows(&table.schema, &predicate, total_rows));
+                let output_rows =
+                    projected_cte_selectivity(db, columns, &predicate, &table.schema, total_rows)
+                        .or_else(|| {
+                            crate::engine::executor::cte::lookup_cte(name).and_then(|cte| {
+                                cte.stats.as_ref().and_then(|stats| {
+                                    measured_cte_selectivity(stats, columns, &predicate)
+                                })
+                            })
+                        })
+                        .map(|sel| (total_rows * sel).max(1.0))
+                        .unwrap_or_else(|| {
+                            estimate_filter_rows(&table.schema, &predicate, total_rows)
+                        });
                 *scan_filter = Some(predicate);
                 *estimated_rows = output_rows;
                 *cost = crate::engine::cbo::Cost::scalar(total_rows);
