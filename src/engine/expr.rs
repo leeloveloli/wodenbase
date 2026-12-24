@@ -2366,7 +2366,7 @@ fn division_by_zero_value() -> Result<Value, QueryError> {
     Ok(Value::Null)
 }
 
-fn strict_numeric_conversion_is_error() -> bool {
+pub(crate) fn strict_numeric_conversion_is_error() -> bool {
     if STRICT_NUMERIC_MATERIALIZATION.with(std::cell::Cell::get) {
         return true;
     }

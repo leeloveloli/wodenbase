@@ -714,7 +714,7 @@ fn execute_explain_inner(
         session.effective_isolation() != crate::storage::IsolationLevel::ReadUncommitted;
     prepare_select_for_read(db, &mut select, consistent_read)?;
     if consistent_read {
-        crate::planner_decorrelate::derived::bound_left_join_driver(db, &mut select);
+        crate::planner_decorrelate::derived::bound_left_join_driver(db, &mut select, None)?;
     }
     if analyze
         && select.joins.iter().any(|j| j.lateral)
@@ -3965,6 +3965,10 @@ fn explain_analyze_join_derived_formatted(
 
     // Phase 1: build the display plan forest once.
     let mut rewritten = select.clone();
+    let (txn, _snapshot_guard) = read_view_for_analyze(db, session)?;
+    if !txn.dirty_read {
+        crate::planner_decorrelate::derived::bound_left_join_driver(db, &mut rewritten, Some(txn))?;
+    }
     let mut cte_plans: HashMap<String, planner::PhysicalPlan> = HashMap::new();
     let mut hint_warnings: Vec<String> = Vec::new();
     let mut inline_derived: Vec<(String, InlineDerivedSelect)> = Vec::new();
@@ -3987,8 +3991,6 @@ fn explain_analyze_join_derived_formatted(
     let body_runnable = !is_lossy;
     let mut exec_fn = || -> Result<Phase2, QueryError> {
         let (stats, inner) = analyze_stats::with_collector(|| -> Result<_, QueryError> {
-            let (txn, _snapshot_guard) = read_view_for_analyze(db, session)?;
-
             let query_start = std::time::Instant::now();
             let mut visible: HashMap<String, std::sync::Arc<crate::engine::api::CteResult>> =
                 HashMap::new();

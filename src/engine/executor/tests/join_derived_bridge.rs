@@ -2140,3 +2140,116 @@ fn grouped_join_narrows_ordered_wildcard_input() {
         "{plan:?}"
     );
 }
+
+const EXTREME_PAGE: &str = "SELECT e.k,e.rev,l.title,d.name,DATE_FORMAT(e.ts,'%Y') FROM
+ (SELECT a.* FROM (SELECT * FROM events WHERE 1=1) a,
+  (SELECT MAX(b.rev) AS top_rev,b.k FROM events b GROUP BY b.k) g
+  WHERE a.k=g.k AND a.rev=g.top_rev) e
+ LEFT JOIN (SELECT k,MAX(rev) AS high FROM events GROUP BY k) unused ON e.k=unused.k
+ LEFT JOIN info l ON e.k=l.k AND e.rev=l.rev
+ LEFT JOIN tags d ON l.title=d.title
+ WHERE 1=1 AND !ISNULL(l.title) AND l.title!='' AND e.flag=0
+ AND e.ts>=STR_TO_DATE('2024-01-01 00:00:00','%Y-%m-%d %H:%i:%s') LIMIT 1,2";
+
+#[test]
+fn filtered_extreme_page_checks_membership_before_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE events(k VARCHAR(8),rev INT,flag CHAR(1),ts DATETIME DEFAULT '2024-01-02',KEY(k,rev))",
+        "INSERT INTO events(k,rev,flag) VALUES ('a',1,'0'),('A',2,'1'),('b',1,'0'),('c',1,'0'),('d',1,'0'),('d',1,'0'),('e',1,''),('f',NULL,'0'),(NULL,1,'0')",
+        "CREATE TABLE info(k VARCHAR(8),rev INT,title VARCHAR(8),UNIQUE(k,rev))",
+        "INSERT INTO info VALUES ('a',1,'old'),('A',2,'new'),('c',1,''),('d',1,'two'),('e',1,'one')",
+        "CREATE TABLE tags(title VARCHAR(8), name VARCHAR(8))",
+        "INSERT INTO tags VALUES ('two','x'),('two','y')",
+    ] {
+engine.execute(sql).unwrap();
+}
+    let run = |q: &str| rows_of(engine.execute(q).unwrap().materialize().unwrap());
+    let plan = |q: &str| run(&format!("EXPLAIN ANALYZE {q}"))[0][0].to_display_string();
+    let q = EXTREME_PAGE;
+    let p = plan(q);
+    assert!(
+        p.contains("Limit 3") && p.contains("anti join") && !p.contains("<unused>"),
+        "{p}"
+    );
+    assert_eq!(run(q).len(), 2);
+    let full = q.replace("LIMIT 1,2", "LIMIT 12");
+    let columns = |sql: &str| {
+        let QueryResponse::ResultSet(result) = engine.execute(sql).unwrap().materialize().unwrap()
+        else {
+            panic!("expected result")
+        };
+        result.columns
+    };
+    for sql in [
+        full.clone(),
+        full.replace("(SELECT * FROM events WHERE 1=1) a", "events a"),
+    ] {
+        assert_eq!(columns(&sql), columns(&sql.replace("LIMIT 12", "")));
+    }
+    let mut actual = run(&full);
+    let mut expected = run(&full.replace("LIMIT 12", ""));
+    assert_eq!(actual.len(), 5);
+    for rows in [&mut actual, &mut expected] {
+        rows.sort_by_key(|r| format!("{r:?}"));
+    }
+    assert_eq!(actual, expected);
+
+    let reversed = full
+        .replace("a.k=g.k AND a.rev=g.top_rev", "g.top_rev=a.rev AND g.k=a.k")
+        .replace("MAX(b.rev)", "MIN(b.rev)");
+    assert!(plan(&reversed).contains("anti join"));
+    let rows = run(&reversed);
+    assert_eq!(rows.len(), 6);
+    assert!(rows.iter().any(|r| r[2].to_display_string() == "old"));
+
+    for fallback in [
+        q.replace(" AND e.rev=l.rev", ""),
+        q.replace("!ISNULL(l.title) AND l.title!=''", "l.title IS NULL"),
+        q.replace("a.rev=g.top_rev", "a.rev<=>g.top_rev"),
+        q.replace("GROUP BY b.k", "WHERE b.rev=1 GROUP BY b.k"),
+        q.replace("a.k=g.k", "a.k=g.k AND a.rev>0"),
+        q.replace("LIMIT 1,2", "ORDER BY e.rev LIMIT 1,2"),
+        q.replace("e.flag=0", "e.flag=0 AND d.name='x'"),
+    ] {
+        let p = plan(&fallback);
+        assert!(!p.contains("Limit 3 "), "{fallback}: {p}");
+    }
+    let mut session = SessionContext::default();
+    let mut query = |sql: &str| {
+        engine
+            .execute_with_session(&mut session, sql)
+            .unwrap()
+            .materialize()
+            .unwrap()
+    };
+    let parameterized = q.replace("LIMIT 1,2", "LIMIT ?,?").replace("'", "''");
+    query(&format!("PREPARE filtered_page FROM '{parameterized}'"));
+    for (offset, size, count) in [(0, 1, 1), (4, 2, 1), (5, 2, 0), (0, 8, 5)] {
+        query(&format!("SET @o={offset}, @n={size}"));
+        assert_eq!(
+            rows_of(query("EXECUTE filtered_page USING @o,@n")).len(),
+            count
+        );
+    }
+    query("START TRANSACTION");
+    query("INSERT INTO events(k,rev,flag) VALUES ('d',2,'0')");
+    assert_eq!(rows_of(query(&full)).len(), 1);
+    query("ROLLBACK");
+    assert_eq!(rows_of(query(&full)).len(), 5);
+
+    // A lossy value late in the scan must still take the diagnostic path.
+    engine
+        .execute("UPDATE events SET flag='x' WHERE k='e'")
+        .unwrap();
+    assert!(!plan(q).contains("anti join"));
+    assert_eq!(rows_of(query(&full)).len(), 5);
+    let warnings = rows_of(query("SHOW WARNINGS"));
+    assert!(
+        warnings
+            .iter()
+            .any(|row| row[1].to_display_string() == "1292"),
+        "{warnings:?}"
+    );
+}

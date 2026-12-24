@@ -4063,11 +4063,6 @@ fn execute_select_inner(
     // Normalize WHERE / HAVING / JOIN-ON before planning and execution so
     // every physical executor observes the same rewritten predicate tree.
     prepare_select_for_read(db, &mut stmt, !txn.dirty_read)?;
-    // Derive the row bound from this execution's bindings and read schema.
-    // A template must never retain the first execution's offset or keys.
-    if !txn.dirty_read {
-        crate::planner_decorrelate::derived::bound_left_join_driver(db, &mut stmt);
-    }
     // Derived sources are planned by the materialization route below. Each
     // executable physical plan validates its own intermediate cardinalities.
     if crate::engine::expr::session_join_size_limit().is_some()
@@ -4085,6 +4080,13 @@ fn execute_select_inner(
     bind_single_table_metadata_inspection_collations(db, &mut stmt);
     let _snapshot_guard =
         (!txn.snapshot_registered).then(|| db.register_statement_snapshot(txn.snapshot_scn));
+    // Derive the row bound from this execution's bindings and read schema.
+    // A template must never retain the first execution's offset or keys.
+    let page_origin = if !txn.dirty_read {
+        crate::planner_decorrelate::derived::bound_left_join_driver(db, &mut stmt, Some(txn))?
+    } else {
+        None
+    };
     if !txn.dirty_read {
         if let Some(shared) = shared_aggregate::factor(db, &stmt) {
             // Use the caller's exact TxnView for both producer and consumers;
@@ -4166,7 +4168,14 @@ fn execute_select_inner(
         return execute_select_with_cte_joins(db, txn, stmt, registry);
     }
     if stmt.derived.is_some() {
-        return execute_derived_select(db, txn, stmt, derived_frequency_spec, registry);
+        return execute_derived_select(
+            db,
+            txn,
+            stmt,
+            derived_frequency_spec,
+            page_origin.as_ref(),
+            registry,
+        );
     }
     // `FROM generate_series(...)` as the sole source (no JOIN): route through
     // the planner so it emits a `PhysicalPlan::GenerateSeries` leaf;
@@ -7436,6 +7445,10 @@ pub(in crate::engine::executor) fn rename_derived_response(
     hints: &[crate::parser::QueryHint],
     response: &mut QueryResponse,
 ) -> Result<(), QueryError> {
+    publish_derived_columns(table, query, hints, derived_response_columns(response)?)
+}
+
+fn derived_response_columns(response: &mut QueryResponse) -> Result<&mut [Column], QueryError> {
     let columns = match response {
         QueryResponse::ResultSet(result) => result.columns.as_mut_slice(),
         QueryResponse::SharedResultSet(result) => Arc::make_mut(&mut result.columns),
@@ -7445,7 +7458,7 @@ pub(in crate::engine::executor) fn rename_derived_response(
                 .error("derived query did not return columns"))
         }
     };
-    publish_derived_columns(table, query, hints, columns)
+    Ok(columns)
 }
 
 fn cte_lookup_cache_candidate(stmt: &Select) -> bool {
@@ -7568,6 +7581,7 @@ fn execute_derived_select(
     txn: TxnView,
     mut stmt: Select,
     derived_frequency_spec: Option<DerivedCountFrequencySpec>,
+    page_origin: Option<&SubQuery>,
     registry: &SessionRegistry,
 ) -> Result<QueryResponse, QueryError> {
     let _rrf_window = hybrid::window_for_select(db, &stmt)?;
@@ -7646,7 +7660,25 @@ fn execute_derived_select(
         None => execute_inner(),
     }?;
     if let Some(table) = stmt.from.first() {
-        rename_derived_response(table, &derived, &stmt.query_hints, &mut inner_response)?;
+        let columns = derived_response_columns(&mut inner_response)?;
+        if let Some(original) = page_origin.and_then(SubQuery::as_select) {
+            // All retained fields refer directly to the original driver.
+            // Restore its physical alias before publishing the derived name.
+            let source = original
+                .derived
+                .as_ref()
+                .and_then(SubQuery::as_select)
+                .unwrap_or(original);
+            for column in columns.iter_mut() {
+                column.source.table = source.from[0].optimizer_hint_name().to_owned();
+            }
+        }
+        publish_derived_columns(
+            table,
+            page_origin.unwrap_or(&derived),
+            &stmt.query_hints,
+            columns,
+        )?;
     }
     if let Some(spec) = derived_frequency_spec {
         let (columns, mut cursor) =
