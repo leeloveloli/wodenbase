@@ -337,6 +337,39 @@ pub(super) fn mark(required: &mut Required, expr: &Expr) {
     );
 }
 
+// Shared by the page bound and unbounded wildcard pruning. Validate the
+// producers and join expressions even when none of their fields are returned.
+pub(super) fn join_scope(db: &Database, inner: &Select) -> Option<Scope> {
+    let mut scope = Scope::new();
+    let base = &inner.from[0];
+    scope.insert(
+        base.optimizer_hint_name().to_ascii_lowercase(),
+        source(db, base, inner.derived.as_ref())?.columns,
+    );
+    for join in &inner.joins {
+        let input = source(db, &join.table, join.derived.as_ref())?;
+        let name = join.table.optimizer_hint_name().to_ascii_lowercase();
+        if scope.insert(name, input.columns).is_some() {
+            return None;
+        }
+        if join
+            .condition
+            .as_ref()
+            .is_some_and(|on| !safe_filter(&scope, on))
+        {
+            return None;
+        }
+    }
+    if inner
+        .selection
+        .as_ref()
+        .is_some_and(|expr| !safe_filter(&scope, expr))
+    {
+        return None;
+    }
+    Some(scope)
+}
+
 fn page_driver(db: &Database, outer: &Select) -> Option<(Select, Vec<bool>)> {
     let inner = outer.derived.as_ref()?.as_select()?;
     if !ordinary(outer)
@@ -368,33 +401,7 @@ fn page_driver(db: &Database, outer: &Select) -> Option<(Select, Vec<bool>)> {
             _ => return None,
         }
     }
-    let mut scope = Scope::new();
-    let base = &inner.from[0];
-    scope.insert(
-        base.optimizer_hint_name().to_ascii_lowercase(),
-        source(db, base, inner.derived.as_ref())?.columns,
-    );
-    for join in &inner.joins {
-        let input = source(db, &join.table, join.derived.as_ref())?;
-        let name = join.table.optimizer_hint_name().to_ascii_lowercase();
-        if scope.insert(name, input.columns).is_some() {
-            return None;
-        }
-        if join
-            .condition
-            .as_ref()
-            .is_some_and(|on| !safe_filter(&scope, on))
-        {
-            return None;
-        }
-    }
-    if inner
-        .selection
-        .as_ref()
-        .is_some_and(|expr| !safe_filter(&scope, expr))
-    {
-        return None;
-    }
+    let scope = join_scope(db, inner)?;
     let mut inner = inner.clone();
     planner::freeze_select_wildcards(db, &mut inner).ok()?;
     let map = build_alias_map(&inner)?;

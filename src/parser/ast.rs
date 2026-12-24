@@ -2630,6 +2630,11 @@ pub struct Select {
     pub json_table: Option<JsonTableSource>,
     pub derived: Option<SubQuery>,
     pub no_merge: bool,
+    /// The catalog pass has already checked predicate movement through a
+    /// joined wildcard. Its remaining filters must stay above this boundary.
+    /// This is independent of view materialization and never persisted.
+    #[serde(skip)]
+    pub pruned_join_wildcard: bool,
     /// An inlined WITH reference still follows CTE column naming rules.
     #[serde(skip)]
     pub inlined_cte: bool,

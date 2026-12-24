@@ -7035,6 +7035,98 @@ fn derived_inputs_keep_only_live_columns_and_push_bound_filters() {
 }
 
 #[test]
+fn joined_wildcard_prunes_live_outputs_and_moves_only_local_filters() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE readings(k INT, rev INT, enabled CHAR(1), amount INT, stamp DATETIME, payload TEXT, hidden INT INVISIBLE)").unwrap();
+    engine
+        .execute("CREATE TABLE tags(ref_id INT, tag INT)")
+        .unwrap();
+    let db = engine.db_for_tests();
+    let optimize = |sql: &str| {
+        let Statement::Select(mut s) = crate::parser::parse_statement(sql).unwrap() else {
+            unreachable!()
+        };
+        crate::planner_decorrelate::derived::pushdown_derived_predicates_with_db(db, &mut s);
+        s
+    };
+    let body = "SELECT x.* FROM (SELECT * FROM readings WHERE 1=1) x,
+        (SELECT k, MAX(rev) AS last_rev FROM readings GROUP BY k) g
+        WHERE x.k=g.k AND x.rev=g.last_rev";
+    let sql = format!(
+        "SELECT d.amount,t.tag FROM ({body}) d LEFT JOIN tags t ON t.ref_id=d.k
+        WHERE d.enabled='0' AND d.stamp>=STR_TO_DATE('2024-01-01 00:00:00','%Y-%m-%d %H:%i:%s') AND t.tag<>0
+        ORDER BY d.rev LIMIT 3,5"
+    );
+    let s = optimize(&sql);
+    let inner = s.derived.as_ref().unwrap().as_select().unwrap();
+    assert_eq!(
+        query_output_column_names(db, inner).unwrap(),
+        ["k", "rev", "amount"]
+    );
+    let residual = crate::parser::expr_to_sql(s.selection.as_ref().unwrap());
+    assert!(
+        residual.contains("tag") && !residual.contains("enabled") && !residual.contains("stamp"),
+        "{residual}"
+    );
+    assert!(inner.limit.is_none());
+    let mut next = inner.clone();
+    crate::planner_decorrelate::derived::pushdown_derived_predicates_with_db(db, &mut next);
+    let scan = next.derived.as_ref().unwrap().as_select().unwrap();
+    let filter = crate::parser::expr_to_sql(scan.selection.as_ref().unwrap());
+    assert!(
+        filter.contains("enabled") && filter.contains("stamp"),
+        "{filter}"
+    );
+    assert_eq!(
+        query_output_column_names(db, scan).unwrap(),
+        ["k", "rev", "amount"]
+    );
+    let group = next.joins[0].derived.as_ref().unwrap().as_select().unwrap();
+    assert!(group.selection.is_none());
+
+    // Repeated passes (including EXPLAIN) must not move a conversion
+    // through a join just because the first pass expanded the wildcard.
+    for (query, column) in [
+        (sql.replace("enabled='0'", "enabled=0"), "enabled"),
+        (
+            sql.replace(" 00:00:00", "").replace(" %H:%i:%s", ""),
+            "stamp",
+        ),
+    ] {
+        let mut mixed = optimize(&query);
+        crate::planner_decorrelate::derived::pushdown_derived_predicates_with_db(db, &mut mixed);
+        assert!(crate::parser::expr_to_sql(mixed.selection.as_ref().unwrap()).contains(column));
+    }
+
+    // Do not skip over an earlier predicate from a different scope either.
+    let guarded = optimize(&sql.replace("AND d.stamp", "AND t.tag / 0 > 1 AND d.stamp"));
+    let remaining = crate::parser::expr_to_sql(guarded.selection.as_ref().unwrap());
+    assert!(
+        remaining.contains("stamp") && !remaining.contains("enabled"),
+        "{remaining}"
+    );
+
+    for blocked in [
+        body.replace("SELECT x.*", "SELECT DISTINCT x.*"),
+        format!("{body} LIMIT 1"),
+        format!("{body} ORDER BY x.k"),
+        body.replace("1=1", "RAND()>0"),
+        body.replace("x.rev=g.last_rev", "x.rev=g.last_rev AND RAND()>0"),
+    ] {
+        let s = optimize(&sql.replace(body, &blocked));
+        let inner = s.derived.as_ref().unwrap().as_select().unwrap();
+        assert!(
+            matches!(
+                inner.projection.as_slice(),
+                [SelectItem::QualifiedWildcard(_)]
+            ),
+            "{blocked}"
+        );
+    }
+}
+
+#[test]
 fn derived_input_null_function_uses_column_statistics() {
     let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
     let engine = open_test_engine(dir.path());

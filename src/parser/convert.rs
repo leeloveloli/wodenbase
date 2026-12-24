@@ -3218,6 +3218,7 @@ fn convert_select(
         json_table: None,
         derived,
         no_merge: false,
+        pruned_join_wildcard: false,
         inlined_cte: false,
         merged_output: None,
         straight_join: select
@@ -10905,6 +10906,7 @@ fn parse_projection_fragment(sql: &str) -> Result<Vec<SelectItem>, ParseError> {
     // Accepting a SELECT tail here would silently truncate source such as
     // `1, 2`, `1 FROM t` or `1 WHERE false` to the first expression.
     let Select {
+        pruned_join_wildcard: _,
         inlined_cte: _,
         merged_output: _,
         rls_security_context: _,
