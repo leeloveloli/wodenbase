@@ -714,7 +714,7 @@ fn execute_explain_inner(
         session.effective_isolation() != crate::storage::IsolationLevel::ReadUncommitted;
     prepare_select_for_read(db, &mut select, consistent_read)?;
     if consistent_read {
-        crate::planner_decorrelate::derived::bound_left_join_driver(db, &mut select, None)?;
+        crate::planner_decorrelate::derived::bound_left_join_driver(db, &mut select, None, true)?;
     }
     if analyze
         && select.joins.iter().any(|j| j.lateral)
@@ -3967,7 +3967,12 @@ fn explain_analyze_join_derived_formatted(
     let mut rewritten = select.clone();
     let (txn, _snapshot_guard) = read_view_for_analyze(db, session)?;
     if !txn.dirty_read {
-        crate::planner_decorrelate::derived::bound_left_join_driver(db, &mut rewritten, Some(txn))?;
+        crate::planner_decorrelate::derived::bound_left_join_driver(
+            db,
+            &mut rewritten,
+            Some(txn),
+            true,
+        )?;
     }
     let mut cte_plans: HashMap<String, planner::PhysicalPlan> = HashMap::new();
     let mut hint_warnings: Vec<String> = Vec::new();

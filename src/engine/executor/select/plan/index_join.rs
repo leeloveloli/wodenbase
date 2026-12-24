@@ -1767,6 +1767,56 @@ pub(super) fn execute_index_nested_loop_join_from_left_rows_inner(
         && !txn.dirty_read
         && !semi_or_anti
         && !crate::engine::rls::statement_security_enabled(db, &right_table.schema)?;
+    // For a strict integer range, the first visible row passing the
+    // residual settles an anti probe. Avoid collecting and caching every
+    // suffix of a hot group. Keep expressions that can raise diagnostics
+    // on later candidates on the ordinary path.
+    let stream_anti = join_type == crate::parser::JoinType::Anti
+        && !right_covering
+        && !txn.dirty_read
+        && !txn.historical
+        && right_table.schema.partitioning.is_none()
+        && !right_table.schema.row_security.enabled
+        && !right_index.has_expression_parts()
+        && !right_index.has_multi_valued_parts()
+        && !right_index.has_prefix_columns()
+        && right_only_residual.is_none()
+        && matches!(joined_residual, Some(Expr::Binary {left, op: BinaryOp::Gt | BinaryOp::Lt, right})
+            if matches!(&**left, Expr::CompoundIdentifier(_))
+                && matches!(&**right, Expr::CompoundIdentifier(_)))
+        && plan.range.as_ref().is_some_and(|r| {
+            matches!(
+                r.target,
+                crate::storage::ParamTarget::Int | crate::storage::ParamTarget::UInt
+            )
+        });
+    if stream_anti {
+        db.check_index_read_view(&right_table.schema, right_index, txn)?;
+    }
+    type Bounds = (Option<IndexBound>, Option<IndexBound>);
+    let visible_entries = |bounds: &Bounds| -> Result<_, QueryError> {
+        let (low, high) = bounds.clone();
+        let mut entries = db.range_index_bounds_entries_visible_with_handle(
+            &index_handle,
+            &right_table.schema,
+            right_index,
+            low,
+            high,
+            txn,
+        )?;
+        let heap = db.cached_heap_handle(right_table.schema.id)?;
+        let mut visible = db
+            .filter_visible_index_entries_mask_with_handle(
+                &heap,
+                &right_table.schema,
+                right_index,
+                &entries,
+                txn,
+            )?
+            .into_iter();
+        entries.retain(|_| visible.next().unwrap_or(false));
+        Ok(entries)
+    };
     for left_row in left_rows {
         crate::engine::cancel::check_cancelled()?;
         let bounds_opt = build_bounds_from_plan(&plan, left_row)?;
@@ -1812,25 +1862,7 @@ pub(super) fn execute_index_nested_loop_join_from_left_rows_inner(
                         capture = RangeCapture::start(reuse_range, cached.len());
                         Arc::clone(cached)
                     } else {
-                        let (low, high) = bounds.clone();
-                        let mut new = db.range_index_bounds_entries_visible_with_handle(
-                            &index_handle,
-                            &right_table.schema,
-                            right_index,
-                            low,
-                            high,
-                            txn,
-                        )?;
-                        let heap = db.cached_heap_handle(right_table.schema.id)?;
-                        let visible_mask = db.filter_visible_index_entries_mask_with_handle(
-                            &heap,
-                            &right_table.schema,
-                            right_index,
-                            &new,
-                            txn,
-                        )?;
-                        let mut visible_iter = visible_mask.into_iter();
-                        new.retain(|_| visible_iter.next().unwrap_or(false));
+                        let new = visible_entries(bounds)?;
                         let arc = Arc::new(new);
                         let retained_bytes = arc
                             .capacity()
@@ -1898,30 +1930,69 @@ pub(super) fn execute_index_nested_loop_join_from_left_rows_inner(
                 );
             }
         } else {
-            let ids: Arc<Vec<RowId>> = match &bounds_opt {
-                None => Arc::new(Vec::new()),
+            let mut cursor = None;
+            let cached_ids = match &bounds_opt {
+                None => None,
+                // A lossy outer value leaves only the equality prefix in
+                // build_bounds_from_plan. Never short-circuit that residual.
+                Some((low, high))
+                    if stream_anti
+                        && low
+                            .iter()
+                            .chain(high)
+                            .any(|bound| bound.key.0.len() > plan.eq_exprs.len()) =>
+                {
+                    cursor = Some(db.range_index_snapshot_cursor(
+                        &right_table.schema,
+                        right_index,
+                        low.clone(),
+                        high.clone(),
+                        txn,
+                    )?);
+                    None
+                }
                 Some(bounds) => {
                     if let Some(cached) = ids_cache.get(bounds) {
                         capture = RangeCapture::start(reuse_range, cached.len());
-                        Arc::clone(cached)
+                        Some(Arc::clone(cached))
                     } else {
-                        let (low, high) = bounds.clone();
-                        let new = db.range_index_bounds_with_handle(
-                            &index_handle,
-                            right_index,
-                            low,
-                            high,
-                        )?;
+                        // Heap visibility alone cannot recover a key moved
+                        // out of this range or reject a newer key moved in.
+                        // Retain the packed point reader when no retired keys
+                        // exist and no repair raced the physical lookup.
+                        let version = db.index_repair_version();
+                        let ids = if db
+                            .has_pending_index_repairs_for(right_table.schema.id, &right_index.name)
+                        {
+                            None
+                        } else {
+                            let (low, high) = bounds.clone();
+                            let ids = db.range_index_bounds_with_handle(
+                                &index_handle,
+                                right_index,
+                                low,
+                                high,
+                            )?;
+                            (version == db.index_repair_version()).then_some(ids)
+                        };
+                        let new = match ids {
+                            Some(ids) => ids,
+                            None => visible_entries(bounds)?
+                                .into_iter()
+                                .map(|(_, id)| id)
+                                .collect(),
+                        };
                         let arc = Arc::new(new);
                         ids_cache.insert(
                             bounds.clone(),
                             Arc::clone(&arc),
                             arc.capacity().saturating_mul(std::mem::size_of::<RowId>()),
                         );
-                        arc
+                        Some(arc)
                     }
                 }
             };
+            let ids = cached_ids.as_deref().map_or(&[][..], Vec::as_slice);
             let heap = heap_handle
                 .as_ref()
                 .expect("non-covering path has heap handle");
@@ -1952,12 +2023,51 @@ pub(super) fn execute_index_nested_loop_join_from_left_rows_inner(
                 continue;
             }
 
-            for row_id in ids.iter() {
+            let mut pending = ids.iter().copied();
+            let mut entries = Vec::new();
+            let mut verify_keys = false;
+            loop {
+                let row_id = if let Some(cursor) = &mut cursor {
+                    if matched {
+                        break;
+                    }
+                    crate::engine::cancel::check_cancelled()?;
+                    // A repair merge can return several entries in one pull.
+                    // A newer physical key may also have moved INTO this
+                    // range while its visible version belongs to another
+                    // group. The residual no longer contains the equality.
+                    if entries.is_empty() {
+                        let version = db.index_repair_version();
+                        entries = cursor.next_chunk(1)?;
+                        verify_keys = db.has_pending_index_repairs_for(
+                            right_table.schema.id,
+                            &right_index.name,
+                        ) || version != db.index_repair_version();
+                    }
+                    let Some((key, id)) = entries.pop() else {
+                        break;
+                    };
+                    if verify_keys
+                        && !db.is_index_entry_version_visible(
+                            &right_table.schema,
+                            right_index,
+                            &key,
+                            id,
+                            txn,
+                        )?
+                    {
+                        continue;
+                    }
+                    id
+                } else {
+                    let Some(id) = pending.next() else { break };
+                    id
+                };
                 let right_row = if let Some(projection) = right_projected_columns {
                     let Some(values) = db.read_row_columns_with_handle(
                         heap,
                         &right_table.schema,
-                        *row_id,
+                        row_id,
                         txn,
                         projection,
                     )?
@@ -1967,7 +2077,7 @@ pub(super) fn execute_index_nested_loop_join_from_left_rows_inner(
                     projected_values_to_plan_row(right_table, projection, values)?
                 } else {
                     let Some(row) =
-                        db.read_row_with_handle(heap, &right_table.schema, *row_id, txn)?
+                        db.read_row_with_handle(heap, &right_table.schema, row_id, txn)?
                     else {
                         continue;
                     };

@@ -4083,7 +4083,12 @@ fn execute_select_inner(
     // Derive the row bound from this execution's bindings and read schema.
     // A template must never retain the first execution's offset or keys.
     let page_origin = if !txn.dirty_read {
-        crate::planner_decorrelate::derived::bound_left_join_driver(db, &mut stmt, Some(txn))?
+        crate::planner_decorrelate::derived::bound_left_join_driver(
+            db,
+            &mut stmt,
+            Some(txn),
+            refresh_stats_on_select(),
+        )?
     } else {
         None
     };
