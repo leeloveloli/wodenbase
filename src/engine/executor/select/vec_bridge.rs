@@ -2118,7 +2118,8 @@ fn preflight_result_projection(
                 let ordered_value_kernel = !source_sensitive_number_rendering
                     && !source_sensitive_value_provenance
                     && !source_sensitive_string_coercion
-                    && program.has_ordered_value_kernel_root();
+                    && (program.has_ordered_value_kernel_root()
+                        || program.has_ordered_integer_case(&schema));
                 if crate::engine::expr::strict_numeric_materialization_active()
                     || (!typed_value_operations
                         && !ordered_value_kernel

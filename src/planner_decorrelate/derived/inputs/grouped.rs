@@ -402,6 +402,32 @@ fn restrict(db: &Database, outer: &Select, pos: usize, inner: &mut Select) -> Op
     None
 }
 
+// The lower wildcard is still a separate producer when the grouping
+// block is prepared. Its ORDER BY (or a synthesized membership predicate)
+// can prevent the ordinary projection pass from reaching it. Bind the
+// original grouping block first, then retain its keys too. Do not expose
+// an outer filter to flattening across a new base-table boundary.
+fn narrow_passthrough(db: &Database, grouped: &mut Select) {
+    if grouped.derived.is_none() || grouped.selection.is_some() {
+        return;
+    }
+    let mut required = Required::default();
+    visit::visit_select(&mut required, grouped);
+    let alias = grouped.from[0].optimizer_hint_name().to_ascii_lowercase();
+    let Some(input) = grouped.derived.as_mut().and_then(SubQuery::as_select_mut) else {
+        return;
+    };
+    let mut bound = input.clone();
+    if planner::freeze_select_wildcards(db, &mut bound).is_err() {
+        return;
+    }
+    let width = bound.projection.len();
+    reduce_projection(&mut bound.projection, &alias, &required);
+    if bound.projection.len() < width {
+        input.projection = bound.projection;
+    }
+}
+
 /// Run on a bound, normalized block before the ordinary derived-table pass
 /// changes the shape of its inputs. A second read of the driving relation
 /// requires a consistent statement snapshot.
@@ -430,6 +456,7 @@ pub(crate) fn optimize(db: &Database, outer: &mut Select) {
     {
         return;
     }
+    page::prune_unused_lookups(db, outer);
     let mut required = Required::default();
     for item in &outer.projection {
         if let SelectItem::QualifiedWildcard(q) = item {
@@ -467,6 +494,7 @@ pub(crate) fn optimize(db: &Database, outer: &mut Select) {
         if !filtered && width == bound.projection.len() {
             continue;
         }
+        narrow_passthrough(db, &mut bound);
         let dest = if index == 0 {
             &mut outer.derived
         } else {

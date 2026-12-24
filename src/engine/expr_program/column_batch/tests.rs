@@ -5762,3 +5762,55 @@ fn signed_power_composition_preserves_nulls_selection_and_diagnostic_order() {
         assert_ne!(output.value_at(0), Value::Null);
     }
 }
+
+#[test]
+fn ordered_integer_case_preserves_mixed_comparison_diagnostics() {
+    let (_, base) = compile("x", ColumnType::VarString);
+    let mut flag = base.fields()[0].clone();
+    flag.name = "flag".into();
+    flag.column_type = ColumnType::Long;
+    let schema = Arc::new(BatchSchema::new(vec![base.fields()[0].clone(), flag]));
+    let input = crate::engine::executor::vec::expr_batch::batch_schema_to_input(&schema);
+    let batch = Batch::new(
+        schema.clone(),
+        vec![
+            ColumnVector::from_values(vec![
+                Value::String("skipped".into()),
+                Value::String("bad".into()),
+                Value::String("1".into()),
+                Value::Null,
+                Value::String("2".into()),
+            ]),
+            ColumnVector::from_values(vec![
+                Value::Int(0),
+                Value::Int(1),
+                Value::Int(1),
+                Value::Int(1),
+                Value::Null,
+            ]),
+        ],
+    );
+    for sql in [
+        "CASE WHEN flag=1 AND x=1 THEN 7 ELSE 2 END",
+        "CASE WHEN flag=0 OR 1=x THEN 7 WHEN flag=1 THEN NULL ELSE 2 END",
+    ] {
+        let expr = crate::parser::parse_expr_fragment(sql).unwrap();
+        let program = ExprCompiler::compile(&expr, &input).unwrap();
+        let legacy = ExprCompiler::compile_legacy_oracle(&expr, &input).unwrap();
+        assert!(program.has_ordered_integer_case(&schema), "{sql}");
+        assert!(program.capability().requires_ordered_evaluation());
+        assert!(!program.column_parallel_safe(&schema));
+        let eval = |p: &ExprProgram| {
+            let warnings = crate::engine::api::StatementWarningSink::default();
+            let rows = crate::engine::api::with_statement_warning_sink(warnings.clone(), || {
+                oracle(p, &batch).unwrap()
+            });
+            let messages = warnings.lock().clone();
+            (rows, messages)
+        };
+        let expected = eval(&legacy);
+        assert_eq!(expected.1.len(), 1);
+        assert!(expected.1[0].message().contains("bad"));
+        assert_eq!(eval(&program), expected);
+    }
+}

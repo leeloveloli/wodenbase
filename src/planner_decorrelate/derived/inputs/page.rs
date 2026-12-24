@@ -316,7 +316,9 @@ fn covered(scope: &Scope, alias: &str, keys: &[Vec<String>], condition: &Expr) -
         let (Some((l, lc)), Some((r, rc))) = (field(left), field(right)) else {
             return false;
         };
-        if (l == alias) == (r == alias) || domain(scope, left) != domain(scope, right) {
+        if (l == alias) == (r == alias)
+            || domain(scope, left).is_none_or(|d| Some(d) != domain(scope, right))
+        {
             return false;
         }
         matched.insert(if l == alias { lc } else { rc });
@@ -487,4 +489,83 @@ pub(crate) fn bound_left_join_driver(db: &Database, select: &mut Select) {
     select.joins.retain(|_| mask.next() == Some(false));
     select.selection = None;
     select.derived = Some(SubQuery::Select(Box::new(inner)));
+}
+
+// A grouped producer can have unrelated optional lookups on either side.
+// Only base relations supply uniqueness proofs here. Unknown domains (in
+// particular derived columns) must never compare equal by lack of evidence.
+pub(super) fn prune_unused_lookups(db: &Database, s: &mut Select) {
+    if !s
+        .joins
+        .iter()
+        .any(|j| j.join_type == JoinType::Left && j.derived.is_none())
+        || !ordinary(s)
+        || s.merged_output.is_some()
+        || !s.group_by.is_empty()
+        || s.limit.is_some()
+        || s.offset.is_some()
+        || !s
+            .joins
+            .iter()
+            .all(|j| matches!(j.join_type, JoinType::Left | JoinType::Inner))
+    {
+        return;
+    }
+    let mut required = Required::default();
+    for item in &s.projection {
+        let SelectItem::Expr { expr, .. } = item else {
+            return;
+        };
+        if direct_column_name(expr).is_none() {
+            return;
+        }
+        mark(&mut required, expr);
+    }
+    if let Some(filter) = &s.selection {
+        mark(&mut required, filter);
+    }
+
+    let mut scope = Scope::new();
+    let mut removable = Vec::with_capacity(s.joins.len());
+    for (table, derived, on) in std::iter::once((&s.from[0], s.derived.as_ref(), None)).chain(
+        s.joins
+            .iter()
+            .map(|j| (&j.table, j.derived.as_ref(), Some(j))),
+    ) {
+        let name = table.optimizer_hint_name().to_ascii_lowercase();
+        let input = source(db, table, derived);
+        let (columns, keys) = input.map(|i| (i.columns, i.keys)).unwrap_or_default();
+        if scope.insert(name.clone(), columns).is_some() {
+            return;
+        }
+        if let Some(join) = on {
+            removable.push(
+                join.join_type == JoinType::Left
+                    && derived.is_none()
+                    && join
+                        .condition
+                        .as_ref()
+                        .is_some_and(|expr| covered(&scope, &name, &keys, expr)),
+            );
+        }
+    }
+    for (join, remove) in s.joins.iter().zip(&mut removable).rev() {
+        let name = join.table.optimizer_hint_name().to_ascii_lowercase();
+        *remove = *remove
+            && !required.qualified.contains_key(&name)
+            && grouped::schema(db, &join.table).is_some_and(|schema| {
+                schema.primary_definition_scn == 0
+                    && required
+                        .bare
+                        .iter()
+                        .all(|c| schema.live_column(c).is_none() && c != "_rowid")
+            });
+        if !*remove {
+            if let Some(on) = &join.condition {
+                mark(&mut required, on);
+            }
+        }
+    }
+    let mut mask = removable.into_iter();
+    s.joins.retain(|_| mask.next() == Some(false));
 }
