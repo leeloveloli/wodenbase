@@ -2253,3 +2253,139 @@ engine.execute(sql).unwrap();
         "{warnings:?}"
     );
 }
+
+#[test]
+fn extreme_page_preserves_ambiguous_group_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let mut exec = |sql: &str| {
+        engine
+            .execute_with_session(&mut session, sql)
+            .unwrap()
+            .materialize()
+            .unwrap()
+    };
+    for sql in [
+        "CREATE TABLE entries(k INT, rev INT, KEY(k, rev))",
+        "CREATE TABLE details(k INT UNIQUE, tag INT)",
+        "INSERT INTO entries VALUES (1,1),(1,2),(2,1),(NULL,2),(3,NULL),(4,1)",
+        "INSERT INTO details VALUES (1,1),(2,1),(3,1),(4,1)",
+    ] {
+        exec(sql);
+    }
+    let q = "SELECT p.k, p.rev FROM (SELECT x.* FROM entries x JOIN
+        (SELECT k AS grp, MAX(rev) AS k FROM entries GROUP BY k) g
+        ON x.k=g.grp AND x.rev=g.k) p
+        JOIN details d ON p.k=d.k WHERE d.tag=1";
+    let mut expected = rows_of(exec(q));
+    let warnings = rows_of(exec("SHOW WARNINGS"));
+    assert_eq!(warnings[0][1], Value::Int(1052));
+    let mut actual = rows_of(exec(&format!("{q} LIMIT 10")));
+    assert_eq!(rows_of(exec("SHOW WARNINGS")), warnings);
+    for rows in [&mut actual, &mut expected] {
+        rows.sort_by_key(|r| r[0].to_display_string());
+    }
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn extreme_page_keeps_grouping_for_skewed_hash_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let exec = |s: &str| engine.execute(s).unwrap().materialize().unwrap();
+    exec("CREATE TABLE entries(k INT, rev INT, flag INT, UNIQUE(k, rev))");
+    exec("CREATE TABLE details(k INT UNIQUE, tag INT)");
+    exec("INSERT INTO details VALUES (1,1),(2,1)");
+    let values = (1..=1024)
+        .map(|n| format!("(1,{n},1)"))
+        .collect::<Vec<_>>()
+        .join(",");
+    exec(&format!(
+        "INSERT INTO entries VALUES (1,NULL,1),(2,1,1),{values}"
+    ));
+    exec("ANALYZE TABLE entries");
+    let q = "SELECT p.k, p.rev FROM (SELECT x.* FROM entries x JOIN
+        (SELECT k AS grp, MAX(rev) AS toprev FROM entries GROUP BY k) g
+        ON x.k=g.grp AND x.rev=g.toprev) p
+        JOIN details d ON p.k=d.k WHERE d.tag=1 AND p.flag=1 LIMIT 10";
+    let plan = rows_of(exec(&format!("EXPLAIN ANALYZE {q}")))[0][0].to_display_string();
+    assert!(!plan.contains("Hash anti join"), "{plan}");
+    let mut actual = rows_of(exec(q));
+    actual.sort_by_key(|r| r[0].to_display_string());
+    assert_eq!(
+        actual,
+        vec![
+            vec![Value::Int(1), Value::Int(1024)],
+            vec![Value::Int(2), Value::Int(1)]
+        ]
+    );
+}
+
+#[test]
+fn extreme_page_index_probe_stops_at_first_visible_witness() {
+    use crate::engine::status_counters::{SessionCounter, SessionStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let exec = |s: &str| engine.execute(s).unwrap().materialize().unwrap();
+    exec("CREATE TABLE entries(k INT, rev INT, flag INT, UNIQUE(k, rev))");
+    exec("CREATE TABLE details(k INT, rev INT, tag INT, UNIQUE(k, rev))");
+    let values = (1..=512)
+        .map(|n| format!("(1,{n},1)"))
+        .collect::<Vec<_>>()
+        .join(",");
+    exec(&format!(
+        "INSERT INTO entries VALUES (1,NULL,1),(2,1,1),(3,900,0),{values}"
+    ));
+    exec(&format!("INSERT INTO details VALUES (2,1,1),{values}"));
+    for i in 0..10 {
+        let more = (1..=1000)
+            .map(|n| format!("({},1,0)", 2 + i * 1000 + n))
+            .collect::<Vec<_>>()
+            .join(",");
+        exec(&format!("INSERT INTO entries VALUES {more}"));
+        exec(&format!("INSERT INTO details VALUES {more}"));
+    }
+    exec("ANALYZE TABLE entries");
+    exec("ANALYZE TABLE details");
+    let q = "SELECT p.k, p.rev FROM (SELECT x.* FROM entries x JOIN
+        (SELECT k AS grp, MAX(rev) AS toprev FROM entries GROUP BY k) g
+        ON x.k=g.grp AND x.rev=g.toprev) p
+        JOIN details d ON p.k=d.k AND p.rev=d.rev WHERE d.tag=1 AND p.flag=1 LIMIT 10";
+    let plan = rows_of(exec(&format!("EXPLAIN ANALYZE {q}")))[0][0].to_display_string();
+    assert!(plan.contains("Index nested loop anti join"), "{plan}");
+    let status = SessionStatus::new_untracked();
+    let mut session = SessionContext {
+        status: Some(status.clone()),
+        ..Default::default()
+    };
+    let mut run = |s: &str| support::execute_materialized(&engine, &mut session, s).unwrap();
+    let check = |response, rev| {
+        let mut rows = rows_of(response);
+        rows.sort_by_key(|r| r[0].to_display_string());
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Int(1), Value::Int(rev)],
+                vec![Value::Int(2), Value::Int(1)]
+            ]
+        );
+    };
+    run("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+    run("START TRANSACTION READ ONLY");
+    check(run(q), 512);
+    // Collecting every suffix takes over 130k heap reads on this group.
+    let reads = status.snapshot().value(SessionCounter::HandlerReadRnd);
+    assert!(reads > 0 && reads < 512 * 8, "random reads: {reads}");
+    check(run(&q.replace("MAX(rev)", "MIN(rev)")), 1);
+    // A newer key inside the probe range is not a witness in this view.
+    exec("UPDATE entries SET k=1 WHERE k=3 AND rev=900");
+    check(run(q), 512);
+    exec("UPDATE entries SET k=3 WHERE k=1 AND rev=900");
+    // The old maximum must still disqualify 511 in this snapshot after
+    // its index entry moves. The next statement after COMMIT sees 511.
+    exec("UPDATE entries SET rev=0 WHERE k=1 AND rev=512");
+    check(run(q), 512);
+    run("COMMIT");
+    check(run(q), 511);
+}

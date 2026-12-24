@@ -92,15 +92,9 @@ fn witness(
     let table = grouped::schema(db, base)?;
     if key == rank
         || !table.live_column(&rank)?.data_type.is_integer()
-        || !table.iter_queryable_indexes().any(|i| {
-            i.predicate.is_none()
-                && !i.has_prefix_columns()
-                && !i.has_expression_parts()
-                && !i.has_multi_valued_parts()
-                && i.columns.len() >= 2
-                && i.columns[0].eq_ignore_ascii_case(&key)
-                && i.columns[1].eq_ignore_ascii_case(&rank)
-        })
+        || !table
+            .iter_queryable_indexes()
+            .any(|i| supports_probe(i, &key, &rank))
     {
         return None;
     }
@@ -260,13 +254,55 @@ fn required_lookup<'a>(
     Some((join, check))
 }
 
+fn supports_probe(index: &crate::storage::schema::IndexSchema, key: &str, rank: &str) -> bool {
+    index.predicate.is_none()
+        && !index.has_prefix_columns()
+        && !index.has_expression_parts()
+        && !index.has_multi_valued_parts()
+        && matches!(index.columns.as_slice(), [first, second, ..]
+            if first.eq_ignore_ascii_case(key) && second.eq_ignore_ascii_case(rank))
+}
+
+pub(super) struct Proof {
+    key: String,
+    rank: String,
+    pub(super) numeric_guard: Option<String>,
+}
+
+impl Proof {
+    pub(super) fn accepts(&self, candidate: &planner::PhysicalPlan) -> bool {
+        use planner::PhysicalPlan::*;
+        planner::plan_any(candidate, &mut |node| match node {
+            // A hash probe may visit every row in a hot group. Both sides
+            // read the same table and the required lookup cannot multiply
+            // rows. Budget pairs using the unfiltered size on both sides.
+            HashJoin {
+                join_type: JoinType::Anti,
+                right,
+                ..
+            } => {
+                let rows = planner::estimated_rows(right);
+                rows * rows <= crate::engine::executor::vec::batch::DEFAULT_BATCH_ROWS as f64
+            }
+            // An index on just the grouping key cannot bound the range.
+            IndexNestedLoopJoin {
+                join_type: JoinType::Anti,
+                right_index,
+                eq_prefix_len,
+                ..
+            } => *eq_prefix_len == 1 && supports_probe(right_index, &self.key, &self.rank),
+            _ => false,
+        })
+    }
+}
+
 pub(super) fn rewrite(
     db: &Database,
     outer: &Select,
     scope: &Scope,
     covered_keys: &[bool],
     inner: &mut Select,
-) -> Option<Option<String>> {
+) -> Option<Proof> {
     let alias = outer.from[0].optimizer_hint_name().to_ascii_lowercase();
     let filter = outer.selection.as_ref()?;
     let base = driver_table(inner)?.clone();
@@ -311,5 +347,9 @@ pub(super) fn rewrite(
         Expr::IsNotNull(Box::new(column(&alias, &key))),
         Expr::IsNotNull(Box::new(column(&alias, &rank))),
     ]);
-    Some(check)
+    Some(Proof {
+        key,
+        rank,
+        numeric_guard: check,
+    })
 }
