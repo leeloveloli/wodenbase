@@ -2175,6 +2175,19 @@ engine.execute(sql).unwrap();
     );
     assert_eq!(run(q).len(), 2);
     let full = q.replace("LIMIT 1,2", "LIMIT 12");
+    let columns = |sql: &str| {
+        let QueryResponse::ResultSet(result) = engine.execute(sql).unwrap().materialize().unwrap()
+        else {
+            panic!("expected result")
+        };
+        result.columns
+    };
+    for sql in [
+        full.clone(),
+        full.replace("(SELECT * FROM events WHERE 1=1) a", "events a"),
+    ] {
+        assert_eq!(columns(&sql), columns(&sql.replace("LIMIT 12", "")));
+    }
     let mut actual = run(&full);
     let mut expected = run(&full.replace("LIMIT 12", ""));
     assert_eq!(actual.len(), 5);

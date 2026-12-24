@@ -374,7 +374,9 @@ B-tree starting with those two columns can support an anti join against
 the unfiltered table. The candidate must have non-NULL keys and no strictly
 better row in its group. Ties survive. A null-rejecting filter on one
 unique lookup can be checked inside the driver before counting rows.
-The outer lookup, predicate and page window remain in place.
+The outer lookup, predicate and page window remain in place. If the
+candidate plan uses a hash anti join with more than one estimated batch
+of witnesses, the optimizer retains the grouped plan.
 
 A string column compared for equality with an integer may cause conversion
 warnings. For that case the executor first checks the column in the statement

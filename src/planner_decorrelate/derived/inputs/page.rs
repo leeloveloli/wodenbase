@@ -490,29 +490,29 @@ pub(crate) fn bound_left_join_driver(
     db: &Database,
     select: &mut Select,
     txn: Option<TxnView>,
-) -> Result<(), crate::types::QueryError> {
+) -> Result<Option<SubQuery>, crate::types::QueryError> {
     if select.limit.is_none()
         || select.joins.is_empty()
         || select.derived.is_none()
         || !planner::decorrelate_enabled_external()
     {
-        return Ok(());
+        return Ok(None);
     }
     let Some(limit) = planner::limit_usize(select.limit.as_ref()) else {
-        return Ok(());
+        return Ok(None);
     };
     let offset = match &select.offset {
         None => 0,
         Some(v) => match planner::limit_usize(Some(v)) {
             Some(n) => n,
-            None => return Ok(()),
+            None => return Ok(None),
         },
     };
     let Some(rows) = limit.checked_add(offset) else {
-        return Ok(());
+        return Ok(None);
     };
     if limit == 0 || rows > crate::engine::executor::vec::batch::DEFAULT_BATCH_ROWS {
-        return Ok(());
+        return Ok(None);
     }
     let Some(PageDriver {
         mut inner,
@@ -521,26 +521,44 @@ pub(crate) fn bound_left_join_driver(
         numeric_guard,
     }) = page_driver(db, select)
     else {
-        return Ok(());
+        return Ok(None);
     };
-    if let Some(name) = numeric_guard {
-        // Plain EXPLAIN must never read table data to choose a plan.
-        let Some(view) = txn else { return Ok(()) };
-        let Some(schema) = grouped::schema(db, &inner.from[0]) else {
-            return Ok(());
+    inner.limit = Some(LimitValue::Rows(rows));
+    if retain_filter {
+        // A matching index is necessary but does not guarantee an index
+        // probe. If costing prefers a multi-batch hash build, the page
+        // cannot stop that build early. Keep the original grouped plan.
+        let Ok(candidate) = planner::plan_prepared_physical_select(db, &inner) else {
+            return Ok(None);
         };
-        if !extreme::clean_numeric_column(db, view, &schema, &name)? {
-            return Ok(());
+        if planner::plan_any(&candidate, &mut |node| {
+            matches!(node,
+                planner::PhysicalPlan::HashJoin {join_type: JoinType::Anti, right, ..}
+                    if planner::estimated_rows(right) > crate::engine::executor::vec::batch::DEFAULT_BATCH_ROWS as f64
+            )
+        }) {
+            return Ok(None);
         }
     }
-    inner.limit = Some(LimitValue::Rows(rows));
+    if let Some(name) = numeric_guard {
+        // Plain EXPLAIN must never read table data to choose a plan.
+        let Some(view) = txn else { return Ok(None) };
+        let Some(schema) = grouped::schema(db, &inner.from[0]) else {
+            return Ok(None);
+        };
+        if !extreme::clean_numeric_column(db, view, &schema, &name)? {
+            return Ok(None);
+        }
+    }
     let mut mask = removable.into_iter();
     select.joins.retain(|_| mask.next() == Some(false));
     if !retain_filter {
         select.selection = None;
     }
-    select.derived = Some(SubQuery::Select(Box::new(inner)));
-    Ok(())
+    let original = select.derived.replace(SubQuery::Select(Box::new(inner)));
+    // Replacing the grouped join also changes the scan alias. Its original
+    // projection still defines the client-visible column origins.
+    Ok(original.filter(|_| retain_filter))
 }
 
 // A grouped producer can have unrelated optional lookups on either side.
