@@ -258,21 +258,26 @@ pub(super) fn optimize(db: &Database, select: &mut Select) -> usize {
             .to_ascii_lowercase();
         if safe[idx] && !predicates.is_empty() {
             let mut moved = Vec::new();
+            let mut blocked = false;
             predicates.retain(|expr| {
-                let Some(rewritten) = rewrite_for_pushdown(expr, &alias, &map) else {
-                    return true;
-                };
-                // A join can duplicate or reject rows. Moving a conversion
-                // or arithmetic expression across it can change diagnostics.
-                let movable = match &joined {
-                    Some(scope) => page::safe_filter(scope, &rewritten),
-                    None => can_move_filter(db, inner, &rewritten),
-                };
-                if !movable {
+                if blocked {
                     return true;
                 }
-                moved.push(rewritten);
-                false
+                let movable =
+                    rewrite_for_pushdown(expr, &alias, &map).filter(|rewritten| match &joined {
+                        Some(scope) => page::safe_filter(scope, rewritten),
+                        None => can_move_filter(db, inner, rewritten),
+                    });
+                if let Some(rewritten) = movable {
+                    moved.push(rewritten);
+                    false
+                } else {
+                    // Only move a safe prefix through a join. A later test
+                    // could suppress warnings from this residual by rejecting
+                    // rows before it runs, even if that later test is safe.
+                    blocked = joined.is_some();
+                    true
+                }
             });
             // Keep the source order and a balanced tree even for long AND lists.
             if !moved.is_empty() {
@@ -300,7 +305,7 @@ pub(super) fn optimize(db: &Database, select: &mut Select) -> usize {
         }
     }
     visit::visit_select(&mut required, select);
-    let preserve_boundary = select.joins.is_empty() || select.selection.is_some();
+    let single_input = select.joins.is_empty();
     for (idx, alias, mut items) in candidates {
         if required.all.contains(&alias) {
             continue;
@@ -316,14 +321,18 @@ pub(super) fn optimize(db: &Database, select: &mut Select) -> usize {
             &mut select.joins[idx - 1].derived
         };
         if let Some(inner) = source.as_mut().and_then(SubQuery::as_select_mut) {
-            // Preserve the barrier against scalar substitution or a second
-            // pushdown of rejected predicates. A join consumer with no
-            // residual can still use the independent left-join page proof.
-            inner.no_merge |= (inner.joins.is_empty() || preserve_boundary)
-                && inner
-                    .projection
-                    .iter()
-                    .any(|item| !matches!(item, SelectItem::Expr { .. }));
+            // An expanded projection must not expose previously rejected
+            // filters to the generic pushdown pass on a later visit.
+            if inner
+                .projection
+                .iter()
+                .any(|item| !matches!(item, SelectItem::Expr { .. }))
+            {
+                inner.pruned_join_wildcard = !inner.joins.is_empty();
+                // Preserve the existing scalar flattening boundary. A join
+                // consumer already rules out scalar substitution.
+                inner.no_merge |= inner.joins.is_empty() || single_input;
+            }
             inner.projection = items;
         }
     }

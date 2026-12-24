@@ -55,7 +55,7 @@ pub fn pushdown_derived_predicates(select: &mut Select) -> usize {
     if let Some(inner) = select.derived.as_ref().and_then(SubQuery::as_select) {
         // A catalog pass may have expanded a joined wildcard while
         // deliberately retaining a warning-producing outer comparison.
-        if (inner.no_merge && !inner.joins.is_empty())
+        if inner.pruned_join_wildcard
             || !derived_pushdown_safe(inner)
             || select
                 .from
@@ -1268,6 +1268,7 @@ mod tests {
             json_table: None,
             derived: None,
             no_merge: false,
+            pruned_join_wildcard: false,
             inlined_cte: false,
             merged_output: None,
             straight_join: false,

@@ -263,9 +263,11 @@ A derived table that projects a single wildcard over inner or cross joins
 can discard unused output columns before materialization. The optimizer
 binds the wildcard against the original inputs and retains columns needed
 by the consumer, including join conditions, residual filters and ordering.
-It can move compatible local predicates into the join block while leaving
-a grouped input's aggregation domain intact. Comparisons that require
-string-to-number conversion stay outside the join to preserve diagnostics.
+It can move a leading sequence of compatible local predicates into the
+join block while leaving a grouped input's aggregation domain intact.
+The first predicate that cannot move, such as a string-to-number comparison,
+and all subsequent predicates stay outside this join. This preserves
+short-circuit evaluation and the number of conversion warnings.
 This optimization requires no row bound. A filter on an optional input
 can still prevent early termination even when column pruning succeeds.
 

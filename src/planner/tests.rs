@@ -7055,7 +7055,7 @@ fn joined_wildcard_prunes_live_outputs_and_moves_only_local_filters() {
         WHERE x.k=g.k AND x.rev=g.last_rev";
     let sql = format!(
         "SELECT d.amount,t.tag FROM ({body}) d LEFT JOIN tags t ON t.ref_id=d.k
-        WHERE d.enabled='0' AND t.tag<>0 AND d.stamp>=STR_TO_DATE('2024-01-01 00:00:00','%Y-%m-%d %H:%i:%s')
+        WHERE d.enabled='0' AND d.stamp>=STR_TO_DATE('2024-01-01 00:00:00','%Y-%m-%d %H:%i:%s') AND t.tag<>0
         ORDER BY d.rev LIMIT 3,5"
     );
     let s = optimize(&sql);
@@ -7098,6 +7098,14 @@ fn joined_wildcard_prunes_live_outputs_and_moves_only_local_filters() {
         crate::planner_decorrelate::derived::pushdown_derived_predicates_with_db(db, &mut mixed);
         assert!(crate::parser::expr_to_sql(mixed.selection.as_ref().unwrap()).contains(column));
     }
+
+    // Do not skip over an earlier predicate from a different scope either.
+    let guarded = optimize(&sql.replace("AND d.stamp", "AND t.tag / 0 > 1 AND d.stamp"));
+    let remaining = crate::parser::expr_to_sql(guarded.selection.as_ref().unwrap());
+    assert!(
+        remaining.contains("stamp") && !remaining.contains("enabled"),
+        "{remaining}"
+    );
 
     for blocked in [
         body.replace("SELECT x.*", "SELECT DISTINCT x.*"),

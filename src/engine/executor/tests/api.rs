@@ -3850,6 +3850,7 @@ fn prepared_limit_offset_and_dml_order_limit_execute() {
         json_table: None,
         derived: None,
         no_merge: false,
+        pruned_join_wildcard: false,
         inlined_cte: false,
         merged_output: None,
         straight_join: false,

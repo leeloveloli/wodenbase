@@ -455,4 +455,51 @@ fn joined_wildcard_preserves_conversion_warning_multiplicity() {
     assert!(warnings
         .iter()
         .all(|w| w[1].to_display_string() == "1292" && w[2].to_display_string().contains("12x")));
+
+    // The conversion or division must see every matching row up to
+    // the first false conjunct, including all copies from a fan-out.
+    for (predicate, code, count) in [
+        ("d.code=0 AND d.k=2", "1292", 3),
+        ("d.k=2 AND d.code=0", "1292", 0),
+        ("d.k/0=1 AND d.k=2", "1365", 4),
+        ("d.k=2 AND d.k/0=1", "1365", 1),
+    ] {
+        let result = read(&sql.replace("d.code=0", predicate));
+        let warnings = read("SHOW WARNINGS");
+        assert_eq!(warnings.len(), count, "{predicate}: {warnings:?}");
+        assert!(warnings.iter().all(|w| w[1].to_display_string() == code));
+        if code == "1292" {
+            assert_eq!(result, vec![vec![Value::Int(2)]]);
+        } else {
+            assert!(result.is_empty());
+        }
+    }
+}
+
+#[test]
+fn materialized_join_view_keeps_point_lookup_after_wildcard_pruning() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE facts(id INT PRIMARY KEY, grp INT, amount INT)",
+        "CREATE TABLE dims(did INT PRIMARY KEY)",
+        "INSERT INTO facts SELECT n, MOD(n,10), n+5 FROM generate_series(1,2000) g(n)",
+        "INSERT INTO dims VALUES (1),(3)",
+        "ANALYZE TABLE facts,dims",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    for projection in ["f.id,f.amount", "f.*"] {
+        engine
+            .execute(&format!(
+                "CREATE OR REPLACE ALGORITHM=TEMPTABLE VIEW v_fact AS
+            SELECT {projection} FROM facts f JOIN dims m ON f.grp=m.did"
+            ))
+            .unwrap();
+        let query = "SELECT id,amount FROM v_fact WHERE id=123";
+        let rows = |q: &str| support::result_rows(engine.execute(q).unwrap());
+        assert_eq!(rows(query), vec![vec![Value::Int(123), Value::Int(128)]]);
+        let plan = rows(&format!("EXPLAIN ANALYZE {query}"))[0][0].to_display_string();
+        assert!(plan.contains("lookup on f using PRIMARY"), "{plan}");
+    }
 }
