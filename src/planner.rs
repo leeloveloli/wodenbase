@@ -19003,6 +19003,15 @@ pub(crate) fn with_planning_params<R>(params: &[Value], f: impl FnOnce() -> R) -
     f()
 }
 
+/// Bound value of `index` for proofs about its domain. Admission plans a
+/// statement before the execution bindings exist, so planning bindings win.
+pub(crate) fn with_planning_param<R>(index: usize, f: impl FnOnce(Option<&Value>) -> R) -> R {
+    PLANNING_PARAMS.with(|slot| match slot.borrow().as_ref() {
+        Some(values) => f(values.get(index)),
+        None => crate::engine::params::with_current_param(index, f),
+    })
+}
+
 /// Schema-only consumers may inspect a planning parameter's SQL domain.
 /// Do not expose or substitute its value into a reusable expression tree.
 pub(crate) fn planning_parameter_domain(
