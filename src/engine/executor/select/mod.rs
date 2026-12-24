@@ -7617,12 +7617,8 @@ fn execute_derived_select(
     registry: &SessionRegistry,
 ) -> Result<QueryResponse, QueryError> {
     let _rrf_window = hybrid::window_for_select(db, &stmt)?;
-    if let Some(mut response) = super::cte::streaming_aggregate::try_execute(db, txn, &stmt)? {
-        // The native relation exposes internal descriptors. Retain the same
-        // protocol metadata as the ordinary derived SELECT boundary.
-        if let QueryResponse::StreamingResultSet(result) = &mut response {
-            result.columns = describe_select_columns(db, &stmt)?;
-        }
+    if let Some(response) = super::cte::streaming_aggregate::try_execute(db, txn, &stmt)? {
+        // The fused producer already bound public names and field attributes.
         return Ok(response);
     }
     let Some(derived) = stmt.derived.take() else {

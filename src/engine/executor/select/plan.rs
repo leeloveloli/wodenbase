@@ -1026,7 +1026,11 @@ pub(crate) fn execute_compiled_select(
 // A temporary grouping publishes COUNT as a field, while PREPARE
 // describes an expression. Ordered and DISTINCT aggregates can require
 // a separate sorted input instead of a temporary grouping table.
-fn publish_group_fields(stmt: &Select, plan: &PhysicalPlan, response: &mut QueryResponse) {
+pub(in crate::engine::executor) fn publish_group_fields(
+    stmt: &Select,
+    plan: &PhysicalPlan,
+    response: &mut QueryResponse,
+) {
     if stmt.group_by.is_empty() || crate::planner::limit_usize(stmt.limit.as_ref()) == Some(0) {
         return;
     }
