@@ -4394,6 +4394,15 @@ fn statistics_rows(
     Ok(rows)
 }
 
+/// Indexes may store a normalized name or the spelling used in ALTER TABLE.
+/// Resolve ordinary key parts against the live column for both name and nullability.
+pub(super) fn index_column_metadata(table: &TableSchema, name: &str) -> (Value, bool) {
+    match table.live_column(name) {
+        Some(column) => (s(&column.name), column.nullable),
+        None => (s(name), false),
+    }
+}
+
 fn append_table_statistics_rows(
     db: &Database,
     rows: &mut Vec<Vec<Value>>,
@@ -4430,21 +4439,8 @@ fn append_table_statistics_rows(
                         if expr.nullable { "YES" } else { "" },
                     )
                 } else {
-                    let label = table
-                        .columns
-                        .iter()
-                        .find(|col| col.name.eq_ignore_ascii_case(column))
-                        .map(|col| if col.nullable { "YES" } else { "" })
-                        .unwrap_or("");
-                    (
-                        s(table
-                            .column_index(column)
-                            .ok()
-                            .map(|i| table.columns[i].name.as_str())
-                            .unwrap_or(column)),
-                        Value::Null,
-                        label,
-                    )
+                    let (name, nullable) = index_column_metadata(table, column);
+                    (name, Value::Null, if nullable { "YES" } else { "" })
                 };
             let sub_part = if matches!(column_value, Value::Null) {
                 // Expression key parts can't have a prefix length.
@@ -4597,6 +4593,7 @@ fn key_column_usage_rows(
                 if index.key_expression(idx).is_some() {
                     continue;
                 }
+                let (name, _) = index_column_metadata(&table, column);
                 rows.push(vec![
                     s("def"),
                     s(&table.database),
@@ -4604,7 +4601,7 @@ fn key_column_usage_rows(
                     s("def"),
                     s(&table.database),
                     s(&table.name),
-                    s(column),
+                    name,
                     Value::Int((idx + 1) as i64),
                     Value::Null,
                     Value::Null,
@@ -6899,7 +6896,12 @@ fn innodb_fields_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryError> {
             for (ordinal, index) in table.iter_public_indexes().enumerate() {
                 let index_id = synth_index_id(object.storage_id, ordinal);
                 for (pos, col) in index.columns.iter().enumerate() {
-                    rows.push(vec![Value::Int(index_id), s(col), Value::Int(pos as i64)]);
+                    let name = if index.key_expression(pos).is_some() {
+                        s(col)
+                    } else {
+                        index_column_metadata(table, col).0
+                    };
+                    rows.push(vec![Value::Int(index_id), name, Value::Int(pos as i64)]);
                 }
             }
         }
