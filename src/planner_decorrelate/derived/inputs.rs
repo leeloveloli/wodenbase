@@ -1,4 +1,4 @@
-//! Reduce materialized single-relation projections before the producer runs.
+//! Reduce materialized projections before the producer runs.
 //! A physical CteScan projection alone is too late to avoid decoding the rows.
 use super::*;
 use crate::parser::visit;
@@ -39,9 +39,26 @@ impl visit::AstVisitor for Required {
 }
 
 fn eligible(inner: &Select) -> bool {
+    if !inner.joins.is_empty() {
+        // Expand only direct wildcard outputs. A computed output, a grouping
+        // boundary or a null-extending join needs its own safety proof.
+        return matches!(
+            inner.projection.as_slice(),
+            [SelectItem::QualifiedWildcard(_) | SelectItem::Wildcard]
+        ) && !inner.inlined_cte
+            && inner.merged_output.is_none()
+            && inner.group_by.is_empty()
+            && inner.order_by.is_empty()
+            && inner.limit.is_none()
+            && inner.offset.is_none()
+            && inner
+                .joins
+                .iter()
+                .all(|j| matches!(j.join_type, JoinType::Inner | JoinType::Cross))
+            && page::ordinary_block(inner);
+    }
     inner.from.len() == 1
         && inner.derived.is_none()
-        && inner.joins.is_empty()
         && inner.values.is_none()
         && inner.json_table.is_none()
         && inner.group_by.is_empty()
@@ -205,6 +222,14 @@ pub(super) fn optimize(db: &Database, select: &mut Select) -> usize {
         if !table.column_aliases.is_empty() || table.name == "$nested_join_preserve" {
             continue;
         }
+        let joined = if inner.joins.is_empty() {
+            None
+        } else {
+            let Some(scope) = page::join_scope(db, inner) else {
+                continue;
+            };
+            Some(scope)
+        };
         let mut expanded = None;
         let producer = if inner
             .projection
@@ -237,7 +262,13 @@ pub(super) fn optimize(db: &Database, select: &mut Select) -> usize {
                 let Some(rewritten) = rewrite_for_pushdown(expr, &alias, &map) else {
                     return true;
                 };
-                if !can_move_filter(db, inner, &rewritten) {
+                // A join can duplicate or reject rows. Moving a conversion
+                // or arithmetic expression across it can change diagnostics.
+                let movable = match &joined {
+                    Some(scope) => page::safe_filter(scope, &rewritten),
+                    None => can_move_filter(db, inner, &rewritten),
+                };
+                if !movable {
                     return true;
                 }
                 moved.push(rewritten);
@@ -269,6 +300,7 @@ pub(super) fn optimize(db: &Database, select: &mut Select) -> usize {
         }
     }
     visit::visit_select(&mut required, select);
+    let preserve_boundary = select.joins.is_empty() || select.selection.is_some();
     for (idx, alias, mut items) in candidates {
         if required.all.contains(&alias) {
             continue;
@@ -284,12 +316,14 @@ pub(super) fn optimize(db: &Database, select: &mut Select) -> usize {
             &mut select.joins[idx - 1].derived
         };
         if let Some(inner) = source.as_mut().and_then(SubQuery::as_select_mut) {
-            // Expanding a wildcard must not make an otherwise non-mergeable
-            // boundary eligible for a later scalar projection substitution.
-            inner.no_merge |= inner
-                .projection
-                .iter()
-                .any(|item| !matches!(item, SelectItem::Expr { .. }));
+            // Preserve the barrier against scalar substitution or a second
+            // pushdown of rejected predicates. A join consumer with no
+            // residual can still use the independent left-join page proof.
+            inner.no_merge |= (inner.joins.is_empty() || preserve_boundary)
+                && inner
+                    .projection
+                    .iter()
+                    .any(|item| !matches!(item, SelectItem::Expr { .. }));
             inner.projection = items;
         }
     }
