@@ -156,17 +156,21 @@ pub struct AutoParamResult {
 /// the classes are:
 ///   `i` : integer (signed or unsigned)
 ///   `f` : floating point
-///   `d` : exact-decimal
+///   `d`, `X`, `W` : string/compact, 128-bit and wide exact decimals
 ///   `s` : text / bytes
 ///   `n` : NULL
 ///   `t` : temporal (date / datetime / timestamp / time)
 ///   `v` : vector
-///   `?` : anything else
+///   `?` : year, JSON and geometry
 fn param_type_tag(value: &Value) -> u8 {
     match value {
         Value::Int(_) | Value::UInt(_) => b'i',
         Value::Float(_) | Value::Double(_) => b'f',
         Value::Decimal(_) | Value::DecimalCompact(_, _) => b'd',
+        // RLS permits numeric comparisons ahead of the policy. Their plans
+        // must never be shared with the nonnumeric fallback below.
+        Value::Decimal128(..) => b'X',
+        Value::DecimalWide(..) => b'W',
         Value::String(text) if crate::vector::VectorDataType::parse(text).is_some() => {
             b'A' + crate::vector::VectorDataType::parse(text).unwrap() as u8
         }
@@ -174,7 +178,7 @@ fn param_type_tag(value: &Value) -> u8 {
         Value::Null => b'n',
         Value::Date(_) | Value::DateTime(_) | Value::Timestamp(_) | Value::Time(_) => b't',
         Value::Vector(v) => b'v' + v.datatype as u8,
-        _ => b'?',
+        Value::Year(_) | Value::Json(_) | Value::Geometry(_) => b'?',
     }
 }
 
