@@ -2025,3 +2025,118 @@ fn grouped_derived_extremum_reuses_finer_groups_and_rechecks_parameters() {
     run("ROLLBACK");
     assert_eq!(rows_of(run(sql)), rows);
 }
+
+#[test]
+fn grouped_join_skips_only_unused_unique_lookups() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    for stmt in [
+        "CREATE TABLE facts(k INT, part INT, flag INT)",
+        "CREATE TABLE dim(k INT, part INT, tag INT, UNIQUE KEY uk(k,part))",
+        "CREATE TABLE detail(k INT, score INT)",
+        "INSERT INTO facts VALUES(1,1,1),(1,2,1),(2,NULL,1),(3,1,1),(4,1,0)",
+        "INSERT INTO dim VALUES(1,1,6),(1,2,7),(2,NULL,8),(2,NULL,9)",
+        "INSERT INTO detail VALUES(1,8),(1,9),(2,3)",
+    ] {
+        e.execute(stmt).unwrap();
+    }
+    let sql = "SELECT f.k,f.part,g.mx FROM facts f
+        LEFT JOIN dim d ON d.part=f.part AND f.k=d.k
+        LEFT JOIN dim x ON d.k=x.k AND x.part=d.part
+        LEFT JOIN (SELECT k,MAX(score) mx FROM detail GROUP BY k) g ON f.k=g.k
+        WHERE flag=1";
+    let run = |s: &str| rows_of(e.execute(s).unwrap().materialize().unwrap());
+    let tables = |s: &str| {
+        run(&format!("EXPLAIN {s}"))
+            .into_iter()
+            .map(|row| row[2].to_display_string())
+            .collect::<Vec<_>>()
+    };
+    let mut rows = run(sql);
+    rows.sort_by_key(|row| (row[0].to_display_string(), row[1].to_display_string()));
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Int(1), Value::Int(1), Value::Int(9)],
+            vec![Value::Int(1), Value::Int(2), Value::Int(9)],
+            vec![Value::Int(2), Value::Null, Value::Int(3)],
+            vec![Value::Int(3), Value::Int(1), Value::Null],
+        ]
+    );
+    let plan = tables(sql);
+    assert!(!plan.iter().any(|t| t == "d" || t == "x"), "{plan:?}");
+    let partial = sql.replace("d.part=f.part AND ", "");
+    assert_eq!(run(&partial).len(), 7);
+    assert!(tables(&partial).iter().any(|t| t == "d"));
+    let filtered = sql.replace("flag=1", "x.tag=6");
+    assert_eq!(run(&filtered).len(), 1);
+    assert!(tables(&filtered).iter().any(|t| t == "d"));
+    assert_eq!(
+        e.execute(&sql.replace("flag=1", "tag=6"))
+            .unwrap_err()
+            .code(),
+        1052
+    );
+    let null_safe = sql.replace("d.part=f.part", "d.part<=>f.part");
+    assert_eq!(run(&null_safe).len(), 5);
+    assert!(tables(&null_safe).iter().any(|t| t == "d"));
+    let single = sql.replace("LEFT JOIN dim x ON d.k=x.k AND x.part=d.part", "");
+    assert_eq!(run(&single.replace("flag=1", "tag=7")).len(), 1);
+    assert!(tables(&single.replace("f.part,g.mx", "d.tag,g.mx"))
+        .iter()
+        .any(|t| t == "d"));
+    assert_eq!(
+        run(&sql
+            .replace("f.k=g.k", "x.k=g.k")
+            .replace("flag=1", "flag=1 AND g.mx IS NULL"))
+        .len(),
+        2
+    );
+}
+
+#[test]
+fn grouped_join_narrows_ordered_wildcard_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    for stmt in [
+        "CREATE TABLE driver(k INT)",
+        "CREATE TABLE observations(id INT PRIMARY KEY,k INT,v INT,extra TEXT)",
+        "INSERT INTO driver VALUES(1),(2),(3)",
+        "INSERT INTO observations VALUES(1,1,4,'a'),(2,1,7,'b'),(3,2,NULL,'c')",
+    ] {
+        e.execute(stmt).unwrap();
+    }
+    let sql = "SELECT f.k,g.v FROM driver f LEFT JOIN
+        (SELECT * FROM (SELECT * FROM observations ORDER BY id DESC) a GROUP BY k) g
+        ON g.k=f.k ORDER BY f.k";
+    assert_eq!(e.execute(sql).unwrap_err().code(), 1055);
+    let mut session = SessionContext::default();
+    let mut run = |s: &str| support::execute_materialized(&e, &mut session, s);
+    run("SET sql_mode=''").unwrap();
+    let expected = rows_of(
+        run(&sql.replace(
+            "SELECT * FROM observations ORDER BY id DESC",
+            "SELECT k,v FROM observations",
+        ))
+        .unwrap(),
+    );
+    assert_eq!(rows_of(run(sql).unwrap()), expected);
+    assert_eq!(expected[0][1], Value::Int(4));
+    assert_eq!(expected[1][1], Value::Null);
+    assert_eq!(expected[2][1], Value::Null);
+    assert_eq!(
+        run(&sql.replace("id DESC", "missing DESC"))
+            .unwrap_err()
+            .code(),
+        1054
+    );
+    assert_eq!(
+        rows_of(run(&sql.replace("id DESC", "id DESC LIMIT 2")).unwrap())[0][1],
+        Value::Int(7)
+    );
+    let plan = rows_of(run(&format!("EXPLAIN {sql}")).unwrap());
+    assert!(
+        !plan.iter().any(|r| r[2].to_display_string() == "a"),
+        "{plan:?}"
+    );
+}

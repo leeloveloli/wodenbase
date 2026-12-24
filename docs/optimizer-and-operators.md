@@ -273,11 +273,17 @@ can still prevent early termination even when column pruning succeeds.
 
 For a grouped derived table over a single input, the optimizer can trim
 unused fields and simple aggregates before materialization. It binds wildcard
-columns and checks grouping rules first. A join on a grouping column can
-also restrict the input to keys from a filtered relation on the driving
-side. This membership test preserves duplicate rows within each group
-and keeps the original join and filter. The optimizer can follow a required
-equality through an earlier inner join when the comparison domains agree.
+columns and checks grouping rules first. For a wildcard over another
+single-table wildcard, pruning can reach the base scan even when the inner
+query has a removable `ORDER BY`. Group keys remain available when the
+outer query does not return them. An inner `LIMIT` or `OFFSET` preserves
+the row selection boundary.
+
+A join on a grouping column can also restrict the input to keys from a
+filtered relation on the driving side. This membership test preserves
+duplicate rows within each group and keeps the original join and filter.
+The optimizer can follow a required equality through an earlier inner
+join when the comparison domains agree.
 An optional join alone does not establish such an equality.
 
 The key filter uses the ordinary subquery access paths and can use an
@@ -286,6 +292,15 @@ the planner chooses indexed probes. A limit, grouping sets, window
 expressions, or a comparison requiring a different collation can prevent
 the rewrite. Permissive grouping still provides no guarantee about which
 row supplies a nonaggregated column.
+
+In a consistent read, a projection joining grouped derived tables can
+also omit unused base tables on the right of a `LEFT JOIN`. Each omitted
+lookup must match at most one row. Ordinary equality must cover a complete
+unique key with matching comparison domains, including string collation.
+The optimizer checks dependencies from the last join back to the first.
+A column used by a filter or a retained join still requires its source.
+Partial keys, null-safe equality and additional non-equality conditions
+keep the lookup.
 
 A consistent read at READ COMMITTED or REPEATABLE READ can fuse a join
 to a derived `MIN` or `MAX` over the same table when both inputs have
@@ -505,6 +520,11 @@ permanently baked into result semantics.
 All execution modes preserve SQL values, NULL handling, errors, exact decimal
 arithmetic, time-zone rules, and collation semantics. Selecting another mode
 does not enable otherwise unsupported SQL.
+
+For a searched `CASE` with integer literal results, a mixed string and
+numeric comparison can use scalar conversion inside a compiled projection.
+The executor evaluates conditions in order and skips unneeded comparisons,
+preserving short-circuit behavior and conversion warnings.
 
 ### Errors and Resource Limits
 
