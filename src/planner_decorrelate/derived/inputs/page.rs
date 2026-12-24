@@ -398,7 +398,7 @@ fn page_driver(db: &Database, outer: &Select) -> Option<PageDriver> {
         .iter()
         .filter(|j| j.join_type == JoinType::Inner && j.derived.is_none());
     let retain_filter = required_joins.next().is_some();
-    if !retain_filter && outer.joins.iter().any(|j|j.join_type==JoinType::Inner) {
+    if !retain_filter && outer.joins.iter().any(|j| j.join_type == JoinType::Inner) {
         return None;
     }
     // Reject unrelated inner joins before expanding wildcards or loading schemas.
@@ -643,10 +643,15 @@ pub(crate) fn bound_left_join_driver(
             return Ok(None);
         };
         if !proof.accepts(&candidate.physical) {
-            let large_build=planner::plan_any(&candidate.physical, &mut |node| matches!(node,
-                planner::PhysicalPlan::HashJoin {join_type:JoinType::Anti,right,..}
-                if planner::estimated_rows(right)>crate::engine::executor::vec::batch::DEFAULT_BATCH_ROWS as f64));
-            if !large_build || !prefer_bounded_probes(db,&mut inner,&candidate.physical,&proof,rows) {
+            let large_build = planner::plan_any(&candidate.physical, &mut |node| {
+                matches!(node, planner::PhysicalPlan::HashJoin {
+                    join_type: JoinType::Anti, right, ..
+                } if planner::estimated_rows(right)
+                    > crate::engine::executor::vec::batch::DEFAULT_BATCH_ROWS as f64)
+            });
+            if !large_build
+                || !prefer_bounded_probes(db, &mut inner, &candidate.physical, &proof, rows)
+            {
                 return Ok(None);
             }
         }

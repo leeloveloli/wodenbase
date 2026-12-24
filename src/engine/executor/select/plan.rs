@@ -1030,25 +1030,44 @@ fn publish_group_fields(stmt: &Select, plan: &PhysicalPlan, response: &mut Query
     if stmt.group_by.is_empty() || crate::planner::limit_usize(stmt.limit.as_ref()) == Some(0) {
         return;
     }
-    let Some(
-        PhysicalPlan::HashAggregate { aggregates, .. }
-        | PhysicalPlan::ParallelHashAggregate { aggregates, .. },
-    ) = super::vec_bridge::hash_aggregate_node(plan)
-    else {
-        return;
+    let aggregates = match super::vec_bridge::hash_aggregate_node(plan) {
+        Some(
+            PhysicalPlan::HashAggregate { aggregates, .. }
+            | PhysicalPlan::ParallelHashAggregate { aggregates, .. },
+        ) => aggregates,
+        // An explicit sort materializes the grouping input even when
+        // the final accumulator itself can stream from that sort.
+        Some(PhysicalPlan::StreamingAggregate {
+            input, aggregates, ..
+        }) if matches!(
+            input.as_ref(),
+            PhysicalPlan::Sort { .. }
+                | PhysicalPlan::ParallelSort { .. }
+                | PhysicalPlan::IncrementalSort { .. }
+        ) =>
+        {
+            aggregates
+        }
+        _ => return,
     };
-    if aggregates.iter().any(|expr|matches!(expr,Expr::Function{name,distinct,..} if *distinct || name.eq_ignore_ascii_case("GROUP_CONCAT") || name.eq_ignore_ascii_case("__GC_ORDERED"))) {
+    if aggregates.iter().any(|expr| {
+        matches!(expr, Expr::Function { name, distinct, .. }
+            if *distinct || name.eq_ignore_ascii_case("GROUP_CONCAT")
+                || name.eq_ignore_ascii_case("__GC_ORDERED"))
+    }) {
         return;
     }
     for (i, item) in stmt.projection.iter().enumerate() {
+        // A wildcard changes subsequent slot numbers.
         let SelectItem::Expr { expr, .. } = item else {
             break;
         };
-        if matches!(expr,Expr::Function{name,..} if name.eq_ignore_ascii_case("COUNT")) {
-            if let Ok(cols) = super::derived_response_columns(response) {
-                if let Some(column) = cols.get_mut(i) {
-                    column.source.numeric_field = true;
-                }
+        if matches!(expr, Expr::Function { name, .. } if name.eq_ignore_ascii_case("COUNT")) {
+            let Ok(columns) = super::derived_response_columns(response) else {
+                return;
+            };
+            if let Some(column) = columns.get_mut(i) {
+                column.source.numeric_field = true;
             }
         }
     }
