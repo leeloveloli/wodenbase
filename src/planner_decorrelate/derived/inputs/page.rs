@@ -268,6 +268,16 @@ fn grouped_source(s: &Select, base: &TableRef, columns: &Columns) -> Option<Sour
             return None;
         };
         let name = output_name(item)?;
+        // GROUP BY binds a bare name to the input column first. A different
+        // expression with the same output alias also emits warning 1052.
+        // Keep that grouped read so normal resolution publishes the warning.
+        if s.group_by
+            .iter()
+            .any(|key| matches!(key, Expr::Identifier(id) if name.eq_ignore_ascii_case(id)))
+            && local_column(expr).as_ref() != Some(&name)
+        {
+            return None;
+        }
         let col = match expr {
             Expr::Function {
                 name,
@@ -377,12 +387,25 @@ pub(super) fn join_scope(db: &Database, inner: &Select) -> Option<Scope> {
 struct PageDriver {
     inner: Select,
     removable: Vec<bool>,
-    retain_filter: bool,
-    numeric_guard: Option<String>,
+    extreme: Option<extreme::Proof>,
 }
 
 fn page_driver(db: &Database, outer: &Select) -> Option<PageDriver> {
     let inner = outer.derived.as_ref()?.as_select()?;
+    let mut required_joins = outer
+        .joins
+        .iter()
+        .filter(|j| j.join_type == JoinType::Inner);
+    let retain_filter = required_joins.next().is_some();
+    // Reject unrelated inner joins before expanding wildcards or loading schemas.
+    if retain_filter
+        && (required_joins.next().is_some()
+            || outer.selection.is_none()
+            || inner.joins.len() != 1
+            || inner.joins[0].derived.is_none())
+    {
+        return None;
+    }
     if !ordinary(outer)
         || !ordinary(inner)
         || !outer.group_by.is_empty()
@@ -427,7 +450,6 @@ fn page_driver(db: &Database, outer: &Select) -> Option<PageDriver> {
         .filter_map(|(name, expr)| Some((name.clone(), domain(&scope, expr)?)))
         .collect();
     let mut outer_scope = Scope::from([(alias.clone(), outputs)]);
-    let retain_filter = outer.joins.iter().any(|j| j.join_type == JoinType::Inner);
     if let Some(filter) = &outer.selection {
         if visit::any_expr(filter, |node| matches!(node, Expr::Identifier(_))) {
             return None;
@@ -456,8 +478,14 @@ fn page_driver(db: &Database, outer: &Select) -> Option<PageDriver> {
         }
         removable.push(covered(&outer_scope, &name, &input.keys, on));
     }
-    let numeric_guard = if retain_filter {
-        extreme::rewrite(db, outer, &outer_scope, &removable, &mut inner)?
+    let extreme = if retain_filter {
+        Some(extreme::rewrite(
+            db,
+            outer,
+            &outer_scope,
+            &removable,
+            &mut inner,
+        )?)
     } else {
         None
     };
@@ -481,8 +509,7 @@ fn page_driver(db: &Database, outer: &Select) -> Option<PageDriver> {
     Some(PageDriver {
         inner,
         removable,
-        retain_filter,
-        numeric_guard,
+        extreme,
     })
 }
 
@@ -490,6 +517,7 @@ pub(crate) fn bound_left_join_driver(
     db: &Database,
     select: &mut Select,
     txn: Option<TxnView>,
+    refresh_stats: bool,
 ) -> Result<Option<SubQuery>, crate::types::QueryError> {
     if select.limit.is_none()
         || select.joins.is_empty()
@@ -517,37 +545,44 @@ pub(crate) fn bound_left_join_driver(
     let Some(PageDriver {
         mut inner,
         removable,
-        retain_filter,
-        numeric_guard,
+        extreme,
     }) = page_driver(db, select)
     else {
         return Ok(None);
     };
     inner.limit = Some(LimitValue::Rows(rows));
-    if retain_filter {
-        // A matching index is necessary but does not guarantee an index
-        // probe. If costing prefers a multi-batch hash build, the page
-        // cannot stop that build early. Keep the original grouped plan.
-        let Ok(candidate) = planner::plan_prepared_physical_select(db, &inner) else {
-            return Ok(None);
-        };
-        if planner::plan_any(&candidate, &mut |node| {
-            matches!(node,
-                planner::PhysicalPlan::HashJoin {join_type: JoinType::Anti, right, ..}
-                    if planner::estimated_rows(right) > crate::engine::executor::vec::batch::DEFAULT_BATCH_ROWS as f64
-            )
-        }) {
+    let retain_filter = extreme.is_some();
+    if let Some(proof) = extreme {
+        // Plain EXPLAIN cannot inspect values. Skip the speculative plan.
+        if proof.numeric_guard.is_some() && txn.is_none() {
             return Ok(None);
         }
-    }
-    if let Some(name) = numeric_guard {
-        // Plain EXPLAIN must never read table data to choose a plan.
-        let Some(view) = txn else { return Ok(None) };
-        let Some(schema) = grouped::schema(db, &inner.from[0]) else {
+        // Match the statistics used when the derived block is subsequently
+        // planned. In particular EXPLAIN refreshes stale inputs, which can
+        // switch a proposed range probe to a hash build.
+        if refresh_stats {
+            db.refresh_stale_stats_for_tables(
+                inner
+                    .from
+                    .iter()
+                    .chain(inner.joins.iter().map(|j| &j.table))
+                    .map(|t| t.name.as_str()),
+            )?;
+        }
+        // The new join predicates have not gone through normalization yet.
+        let Ok(candidate) = planner::plan_select(db, &inner) else {
             return Ok(None);
         };
-        if !extreme::clean_numeric_column(db, view, &schema, &name)? {
+        if !proof.accepts(&candidate.physical) {
             return Ok(None);
+        }
+        if let (Some(name), Some(view)) = (proof.numeric_guard, txn) {
+            let Some(schema) = grouped::schema(db, &inner.from[0]) else {
+                return Ok(None);
+            };
+            if !extreme::clean_numeric_column(db, view, &schema, &name)? {
+                return Ok(None);
+            }
         }
     }
     let mut mask = removable.into_iter();
