@@ -3791,6 +3791,34 @@ fn coerce_value_with_unsigned(
                 }
                 return Ok(Value::Date(d));
             }
+            let character = match &value {
+                Value::String(s) => Some(s.as_str()),
+                Value::SmallString(bytes) => std::str::from_utf8(bytes).ok(),
+                Value::Bytes(bytes) => std::str::from_utf8(bytes).ok(),
+                _ => None,
+            };
+            let value = if let Some(text) = character {
+                let trimmed = text.trim();
+                let unsigned = trimmed.strip_prefix('+').unwrap_or(trimmed);
+                let digits = unsigned.split_once('.').map_or(unsigned, |(digits, _)| digits);
+                if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                    && !is_numeric_zero_temporal_literal(trimmed)
+                {
+                    match crate::util::temporal::parse_compact_datetime_string(trimmed) {
+                        Some(parts) => Value::String(format!(
+                            "{:04}-{:02}-{:02}", parts.year, parts.month, parts.day
+                        )),
+                        None => {
+                            temporal_violation(format!("incorrect date value: '{text}'"))?;
+                            return Ok(Value::Date(ZERO_DATE_SENTINEL));
+                        }
+                    }
+                } else {
+                    value
+                }
+            } else {
+                value
+            };
             // Validate via the canonical "YYYY-MM-DD" string then
             // upgrade to `Value::Date` so the codec encode path
             // skips its parser.

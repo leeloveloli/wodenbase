@@ -207,6 +207,13 @@ second range. With both log_bin and sql_log_bin enabled, values outside that wir
 are rejected with 1264 before row mutation. Native WAL replication preserves the full range;
 sql_log_bin=0 permits local extended-range writes that are absent from the MySQL binlog.
 
+DATE assignment distinguishes numeric values from character fields: numeric `127`
+represents `2000-01-27`, while the incomplete character date `'127'` raises 1292
+in strict mode, or stores the zero date with a warning in non-strict mode.
+Complete compact character dates such as `'000127'` and `'20240101'` are accepted.
+The deprecated `YEAR(4)` type declaration emits a warning; calls to the `YEAR()`
+function in partition or column expressions do not emit that type warning.
+
 Two-digit input to `YEAR` maps `1..69` to 2001..2069 and `70..99` to 1970..1999. Invalid
 times, zero dates, zero month/day, and dates with only valid components are governed by
 `STRICT_*`, `NO_ZERO_DATE`, `NO_ZERO_IN_DATE`, and `ALLOW_INVALID_DATES`. Do not rely on

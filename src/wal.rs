@@ -7947,17 +7947,54 @@ fn default_wal_sync_method(strict: bool) -> WalSyncMethod {
 }
 
 /// Resolve and pin the process-wide WAL sync method. `WB_WAL_SYNC_METHOD`
-/// always wins; otherwise a platform-correct default is chosen from the
-/// durability strictness. Called once when the `Database` opens.
-pub fn configure_wal_sync_method(strict: bool) {
+/// selects the method subject to the strict durability constraint; otherwise
+/// use the platform default. The guard reserves that constraint until drop.
+pub fn configure_wal_sync_method(strict: bool) -> Result<WalSyncPolicyGuard, QueryError> {
     let method = wal_sync_method_from_env().unwrap_or_else(|| default_wal_sync_method(strict));
+    let mut strict_databases = WAL_STRICT_DATABASES.lock();
+    validate_wal_sync_method(method, strict || *strict_databases > 0)?;
     WAL_SYNC_METHOD.store(method.to_u8(), Ordering::Release);
+    if strict {
+        *strict_databases += 1;
+    }
+    Ok(WalSyncPolicyGuard { strict })
 }
 
-/// Override the pinned method at runtime (the `wb_wal_sync_method`
-/// sysvar `SET GLOBAL` path).
-pub fn set_wal_sync_method(method: WalSyncMethod) {
+// The method is process-wide, so a relaxed database must not disable sync for
+// another live strict database. This lock is used only at open/drop/SET time.
+static WAL_STRICT_DATABASES: parking_lot::Mutex<usize> = parking_lot::Mutex::new(0);
+
+/// Keeps strict synchronization mandatory until its database has finished teardown.
+#[must_use]
+#[derive(Debug)]
+pub struct WalSyncPolicyGuard {
+    strict: bool,
+}
+
+impl Drop for WalSyncPolicyGuard {
+    fn drop(&mut self) {
+        if self.strict {
+            *WAL_STRICT_DATABASES.lock() -= 1;
+        }
+    }
+}
+
+fn validate_wal_sync_method(method: WalSyncMethod, strict: bool) -> Result<(), QueryError> {
+    if strict && method == WalSyncMethod::Nosync {
+        return Err(error(
+            crate::error::catalog::ER_WRONG_VALUE_FOR_VAR,
+            "wb_wal_sync_method='nosync' is incompatible with durability=strict; choose a synchronizing WAL method or explicitly use relaxed durability",
+        ));
+    }
+    Ok(())
+}
+
+/// Override the process-wide method while honoring every live strict database.
+pub fn set_wal_sync_method(method: WalSyncMethod) -> Result<(), QueryError> {
+    let strict_databases = WAL_STRICT_DATABASES.lock();
+    validate_wal_sync_method(method, *strict_databases > 0)?;
     WAL_SYNC_METHOD.store(method.to_u8(), Ordering::Release);
+    Ok(())
 }
 
 /// The method `sync_wal_file` will use. Before `configure_wal_sync_method`

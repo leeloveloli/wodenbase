@@ -12306,7 +12306,9 @@ fn coerce_div_operand(value: &Value) -> Result<Value, QueryError> {
     if matches!(value, Value::Float(_) | Value::Double(_)) {
         let mut buffer = ryu::Buffer::new();
         let text = match value {
-            Value::Float(n) if n.is_finite() => buffer.format_finite(*n),
+            // FLOAT's shortest f32 text only round-trips to the same f32;
+            // it need not denote the actual promoted value used by DIV.
+            Value::Float(n) if n.is_finite() => buffer.format_finite(f64::from(*n)),
             Value::Double(n) if n.is_finite() && n.abs() < 1.0e65 => buffer.format_finite(*n),
             Value::Double(n) if n.is_finite() => {
                 let text = n.to_string();

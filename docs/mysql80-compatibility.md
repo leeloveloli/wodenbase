@@ -939,7 +939,9 @@ inputs and intermediates materialize at most 130 digits; `DOUBLE` to
 `SIGNED`/`UNSIGNED` checks the half-open target interval before conversion.
 Unary minus preserves the UNSIGNED type origin, so an unsigned column crossing
 the signed domain reports 1690 while an exact numeric literal of the same shape
-can still promote to DECIMAL. `DIV` rejects Geometry/Vector operands at binding
+can still promote to DECIMAL. FLOAT operands of `DIV` are promoted to DOUBLE
+before decimal conversion, preserving the stored binary32 value on either side
+of the division. `DIV` rejects Geometry/Vector operands at binding
 time and returns 1210 instead of evaluating an invalid structural value first
 and reporting a secondary error. These semantics apply in all three
 vectorization modes: `off|on|auto`.

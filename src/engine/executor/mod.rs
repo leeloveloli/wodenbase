@@ -638,6 +638,35 @@ fn emit_source_syntax_warnings(sql: &str, parser_mode_bits: u16) {
             .any(|token| matches!(token, Token::Comma))
     }
 
+    // YEAR(...) also occurs in partition, generated-column, CHECK and
+    // DEFAULT expressions. Only declaration positions denote a type width.
+    let year_is_type = |tokens: &[Token], index: usize| -> bool {
+        if index
+            .checked_sub(1)
+            .is_some_and(|i| word(&tokens[i], "RETURNS"))
+        {
+            return true;
+        }
+        let Some(Token::Word(_)) = index.checked_sub(1).and_then(|i| tokens.get(i)) else {
+            return false;
+        };
+        let declaration = index.checked_sub(2).and_then(|i| tokens.get(i));
+        matches!(declaration, Some(Token::LParen | Token::Comma))
+            || declaration.is_some_and(|token| {
+                [
+                    "COLUMN", "ADD", "MODIFY", "CHANGE", "DECLARE", "IN", "OUT", "INOUT",
+                ]
+                .iter()
+                .any(|name| word(token, name))
+            })
+            || index
+                .checked_sub(3)
+                .is_some_and(|i| word(&tokens[i], "CHANGE"))
+            || index
+                .checked_sub(4)
+                .is_some_and(|i| word(&tokens[i], "CHANGE") && word(&tokens[i + 1], "COLUMN"))
+    };
+
     let mut warning_1681_count = 0usize;
     let mut warning_year_count = 0usize;
     let mut warning_utf8mb3_count = 0usize;
@@ -718,7 +747,7 @@ fn emit_source_syntax_warnings(sql: &str, parser_mode_bits: u16) {
                     warning_1681_count += 1;
                 }
             }
-            "YEAR" => {
+            "YEAR" if year_is_type(&tokens, index) => {
                 if has_parens {
                     warning_year_count += 1;
                 }

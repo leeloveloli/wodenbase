@@ -1653,6 +1653,8 @@ pub struct Database {
     copy_file_stage_test_hook: Mutex<Option<(u8, Arc<DdlBackfillTestHook>)>>,
     #[cfg(test)]
     copy_sync_failure: AtomicBool,
+    // Drop after storage workers and log handles have finished teardown.
+    _wal_sync_policy: crate::wal::WalSyncPolicyGuard,
 }
 
 #[cfg(not(test))]
