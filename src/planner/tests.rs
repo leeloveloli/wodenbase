@@ -7478,3 +7478,41 @@ fn blocking_order_compares_parallel_heap_and_prices_the_rewritten_input() {
         },
     );
 }
+
+#[test]
+fn mixed_numeric_cte_frequency_accounts_for_multiple_spellings() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for q in [
+        "CREATE TABLE dist(x VARCHAR(10),stamp DATETIME DEFAULT '2024-01-01 12:00:00')",
+        "INSERT INTO dist(x) VALUES (''),('00'),('0'),('1'),(NULL)",
+        "ANALYZE TABLE dist",
+    ] {
+        engine.execute(q).unwrap();
+    }
+    let db = engine.db_for_tests();
+    let crate::engine::api::QueryResponse::ResultSet(rs) = engine
+        .execute("SELECT x AS y, stamp FROM dist")
+        .unwrap()
+        .materialize()
+        .unwrap()
+    else {
+        panic!()
+    };
+    let check = |pred: &str| {
+        mixed_numeric_cte_selectivity(
+            &db,
+            &rs.columns,
+            &crate::parser::parse_expr_fragment(pred).unwrap(),
+        )
+    };
+    assert_eq!(check("y=0"), Some(0.6));
+    assert_eq!(check("0<>y"), Some(0.2));
+    assert_eq!(check("y='0'"), None);
+    let predicate=crate::parser::parse_expr_fragment(
+        "stamp >= STR_TO_DATE('2023-12-01 00:00:00','%Y-%m-%d %H:%i:%s') AND y=0 AND stamp < STR_TO_DATE('2024-02-01 00:00:00','%Y-%m-%d %H:%i:%s')"
+    ).unwrap();
+    let schema = TableSchema::synthetic_for_planning("projected", &rs.columns);
+    let sel = projected_cte_selectivity(&db, &rs.columns, &predicate, &schema, 5.0).unwrap();
+    assert!(sel > 0.5 && sel <= 0.6, "{sel}");
+}

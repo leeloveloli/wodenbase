@@ -384,13 +384,38 @@ comparison, the executor walks the range in the statement snapshot and
 stops at the first visible match. A hash anti join can compare every pair
 when all versions share a group. The optimizer only accepts this alternative
 when the square of the estimated table size fits within one batch of
-candidate pairs. Otherwise it retains the grouped plan.
+candidate pairs. For a large witness build, it can instead price an
+indexed range probe against the requested prefix. The probe must pass
+the same index checks and reduce estimated cost. Otherwise the grouped
+plan remains in place.
 
-A string column compared for equality with an integer may cause conversion
-warnings. For that case the executor first checks the column in the statement
-snapshot and falls back on unsafe values. Plain `EXPLAIN` does not scan data
-and shows the conservative plan. Use `EXPLAIN ANALYZE` to see the selected
-operators and client timing to include the column check.
+A comparison of a string column with an integer can produce conversion
+warnings. One snapshot check covers repeated `=` and `<>` comparisons on
+the same column. Unsafe values retain the grouped plan. Plain `EXPLAIN`
+does not scan data and shows the conservative plan. Use `EXPLAIN ANALYZE`
+to see the selected operators and client timing to include the column check.
+For a projected text field with a known origin, a complete frequency table
+can inform the estimate by counting distinct spellings with equal numeric
+values. Estimates never authorize conversion or row elimination.
+
+An additional grouped lookup used only to test `MAX(x) > c` or
+`MIN(x) < c` can become a semi join before pagination. Inclusive comparisons
+are eligible too. The lookup must preserve the complete group, use an
+indexed grouping key and compare an integer measure with an integer
+constant. An earlier row can satisfy the test even when the extremal row
+does not. Other dependencies on the aggregate retain the original join.
+
+An empty, resident driver can skip a joined derived input after binding
+when all outer joins preserve emptiness and the skipped block contains
+only safe projections, comparisons and supported grouped inputs. The
+same guard applies to dependent producers in `EXPLAIN ANALYZE`. Expressions
+that could emit diagnostics still run.
+
+For a `DATETIME` formatted with `DATE_FORMAT(ts, '%Y-%m-%d %H:%i:%s')`,
+a comparison with a typed whole-second constant can restrict B-tree
+and Zone Map scans to the corresponding time range. Equality includes
+the entire fractional second. The original predicate remains in place
+and special temporal values retain their diagnostic path.
 
 If a B-tree, a KNN scan, or an existing Sort already provides the full
 required order, the planner eliminates the redundant Sort. When only a partial

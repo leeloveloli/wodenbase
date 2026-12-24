@@ -3712,6 +3712,9 @@ fn derived_stub_columns_for_explain(
 /// Keep consumer bounds with the display-plan input. Planning detaches derived
 /// sources, so thread-local hints alone cannot survive until materialization.
 struct InlineDerivedSelect {
+    // A guard covers this producer and its whole dependency subtree.
+    // The full display plan is still bound before any execution can skip it.
+    empty_guard: Option<(String, Vec<Column>)>,
     select: Select,
     /// A set-operation or WITH body planned as one complete tree. EXPLAIN
     /// ANALYZE materializes it through the ordinary CTE path, which yields
@@ -3820,6 +3823,14 @@ fn plan_select_with_inline_derived_for_explain(
         super::super::dispatch::rollup_window_topk_hint_for_window_derived(select, source)
     });
     let mut local_inners = Vec::new();
+    let can_guard = select.derived.is_some()
+        && select.from.len() == 1
+        && select.joins.iter().all(|j| {
+            matches!(
+                j.join_type,
+                crate::parser::JoinType::Inner | crate::parser::JoinType::Left
+            )
+        });
     if let Some(sub) = select.derived.take() {
         let alias = select
             .from
@@ -3867,6 +3878,12 @@ fn plan_select_with_inline_derived_for_explain(
     }
 
     for (key, inner, complete_plan, window_topk, rollup_topk, sub) in local_inners {
+        let first_child = inline_derived.len();
+        let guarded = can_guard
+            && key != select.from[0].name
+            && sub
+                .as_select()
+                .is_some_and(|s| crate::planner_decorrelate::derived::can_skip_producer(db, s));
         let _window_hint = super::super::dispatch::set_window_topk_hint(window_topk.clone());
         if let Some(inner_plan) = complete_plan {
             let est = planner::estimated_rows(&inner_plan);
@@ -3881,6 +3898,7 @@ fn plan_select_with_inline_derived_for_explain(
             inline_derived.push((
                 key.clone(),
                 InlineDerivedSelect {
+                    empty_guard: None,
                     select: Select {
                         rls_security_context: None,
                         rls_expression_settings: None,
@@ -3924,12 +3942,20 @@ fn plan_select_with_inline_derived_for_explain(
         inline_derived.push((
             key,
             InlineDerivedSelect {
+                empty_guard: None,
                 select: prepared,
                 body: None,
                 window_topk,
                 rollup_topk,
             },
         ));
+        if guarded {
+            for (name, child) in &mut inline_derived[first_child..] {
+                if let Some(stub) = super::cte::lookup_cte(name) {
+                    child.empty_guard = Some((select.from[0].name.clone(), stub.columns.clone()));
+                }
+            }
+        }
     }
 
     refresh_stale_stats_for_select(db, select).ok();
@@ -4006,6 +4032,17 @@ fn explain_analyze_join_derived_formatted(
                 let Some(inl_plan) = cte_plans.get(key) else {
                     continue;
                 };
+                if let Some((driver, columns)) = &inl_select.empty_guard {
+                    if visible
+                        .get(driver)
+                        .is_some_and(|c| c.spill.is_none() && c.store.nrows() == 0)
+                    {
+                        let empty =
+                            crate::engine::api::CteResult::materialized(columns.clone(), vec![]);
+                        visible.insert(key.clone(), std::sync::Arc::new(empty));
+                        continue;
+                    }
+                }
                 let inl_result = match &inl_select.body {
                     Some(body) => crate::engine::executor::cte::materialize_single_cte(
                         db,

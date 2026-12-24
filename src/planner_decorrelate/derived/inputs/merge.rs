@@ -478,7 +478,6 @@ fn compatible(scope: &HashMap<String, Arc<TableSchema>>, a: &Field, b: &Field) -
 
 pub(crate) fn can_skip_producer(db: &Database, s: &Select) -> bool {
     if !page::ordinary_block(s)
-        || !s.joins.is_empty()
         || s.derived.is_some()
         || s.limit.is_some()
         || s.offset.is_some()
@@ -491,7 +490,31 @@ pub(crate) fn can_skip_producer(db: &Database, s: &Select) -> bool {
     let Some(schema) = grouped::schema(db, &s.from[0]) else {
         return false;
     };
-    grouped::safe_selection(s, &schema)
+    if !s.joins.is_empty() {
+        // Do not hide a snapshot/definition error, a bad alias or a
+        // warning-producing computed expression behind an empty driver.
+        return schema.primary_definition_scn == 0
+            && s.group_by.is_empty()
+            && s.joins.iter().all(|j| {
+                matches!(
+                    j.join_type,
+                    JoinType::Inner | JoinType::Left | JoinType::Cross
+                ) && (if let Some(sub) = &j.derived {
+                    sub.as_select()
+                        .is_some_and(|q| q.joins.is_empty() && can_skip_producer(db, q))
+                } else {
+                    grouped::schema(db, &j.table).is_some_and(|t| t.primary_definition_scn == 0)
+                })
+            })
+            && s.projection.iter().all(|p| match p {
+                SelectItem::Expr { expr, .. } => direct_column_name(expr).is_some(),
+                SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => true,
+            })
+            && page::join_scope(db, s).is_some()
+            && planner::validate_select_column_references(db, s).is_ok();
+    }
+    schema.primary_definition_scn == 0
+        && grouped::safe_selection(s, &schema)
         && s.projection.iter().all(|p| {
             matches!(p, SelectItem::Wildcard | SelectItem::QualifiedWildcard(_))
                 || grouped::simple_output(p, &schema)

@@ -1091,6 +1091,10 @@ fn prepare_window_execution(
         let descriptor = crate::engine::expr_type::infer_expr_type(win_expr, &window_type_context);
         let mut output_source = crate::types::ColumnSource::default();
         descriptor.apply_to_source(&mut output_source);
+        // PREPARE describes the COUNT expression. Execution publishes a
+        // field of the window result unless the limit skips that stage.
+        output_source.numeric_field = name.eq_ignore_ascii_case("COUNT")
+            && crate::planner::limit_usize(original_limit.as_ref()) != Some(0);
         if matches!(
             name.to_ascii_uppercase().as_str(),
             "BIT_AND" | "BIT_OR" | "BIT_XOR"

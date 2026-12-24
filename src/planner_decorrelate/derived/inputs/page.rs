@@ -388,6 +388,7 @@ struct PageDriver {
     inner: Select,
     removable: Vec<bool>,
     extreme: Option<extreme::Proof>,
+    residual: Option<Expr>,
 }
 
 fn page_driver(db: &Database, outer: &Select) -> Option<PageDriver> {
@@ -395,8 +396,11 @@ fn page_driver(db: &Database, outer: &Select) -> Option<PageDriver> {
     let mut required_joins = outer
         .joins
         .iter()
-        .filter(|j| j.join_type == JoinType::Inner);
+        .filter(|j| j.join_type == JoinType::Inner && j.derived.is_none());
     let retain_filter = required_joins.next().is_some();
+    if !retain_filter && outer.joins.iter().any(|j| j.join_type == JoinType::Inner) {
+        return None;
+    }
     // Reject unrelated inner joins before expanding wildcards or loading schemas.
     if retain_filter
         && (required_joins.next().is_some()
@@ -461,8 +465,6 @@ fn page_driver(db: &Database, outer: &Select) -> Option<PageDriver> {
             let moved = rewrite_for_pushdown(filter, &alias, &map)?;
             inner.selection =
                 combine_conjuncts(inner.selection.take().into_iter().chain([moved]).collect());
-        } else {
-            mark(&mut required, filter);
         }
     }
     let mut removable = Vec::with_capacity(outer.joins.len());
@@ -478,28 +480,53 @@ fn page_driver(db: &Database, outer: &Select) -> Option<PageDriver> {
         }
         removable.push(covered(&outer_scope, &name, &input.keys, on));
     }
-    let extreme = if retain_filter {
-        Some(extreme::rewrite(
+    let mut consumed = None;
+    let (extreme, residual) = if retain_filter {
+        let mut filter = outer.selection.clone()?;
+        let mut refs = Required::default();
+        mark(&mut refs, &filter);
+        // A comparison with an aggregate rejects the NULL-extended row
+        // even if generic normalization left a derived LEFT JOIN intact.
+        let mut membership = None;
+        if let Some(idx) = outer.joins.iter().position(|j| {
+            j.derived.is_some()
+                && refs
+                    .qualified
+                    .contains_key(&j.table.optimizer_hint_name().to_ascii_lowercase())
+        }) {
+            let (semi, remaining) = extreme::membership(db, outer, &required, &removable, idx)?;
+            membership = Some((idx, semi));
+            consumed = Some(idx);
+            filter = remaining;
+        }
+        mark(&mut required, &filter);
+        let guard = extreme::rewrite(
             db,
             outer,
             &outer_scope,
             &removable,
             &mut inner,
-        )?)
+            membership,
+            &filter,
+        )?;
+        (Some(guard), Some(filter))
     } else {
-        None
+        (None, None)
     };
     // Walk backwards so later ON clauses keep their dependencies. Only
     // ordinary '=' over a complete, compatible key proves at most one match.
-    for (join, remove) in outer.joins.iter().zip(&mut removable).rev() {
+    for (index, (join, remove)) in outer.joins.iter().zip(&mut removable).enumerate().rev() {
         let name = join.table.optimizer_hint_name().to_ascii_lowercase();
-        *remove &= join.join_type == JoinType::Left
+        *remove &= (join.join_type == JoinType::Left || Some(index) == consumed)
             && required.bare.is_empty()
             && !required.all.contains(&name)
             && !required.qualified.contains_key(&name);
         if !*remove {
             mark(&mut required, join.condition.as_ref()?);
         }
+    }
+    if consumed.is_some_and(|i| !removable[i]) {
+        return None;
     }
     if !required.all.contains(&alias) {
         reduce_projection(&mut inner.projection, &alias, &required);
@@ -510,6 +537,48 @@ fn page_driver(db: &Database, outer: &Select) -> Option<PageDriver> {
         inner,
         removable,
         extreme,
+        residual,
+    })
+}
+
+// Only the generated witness edge is constrained. Verify the alternative
+// actually uses an index and can plausibly finish before the full scan.
+// The outer block and all caller-supplied hints are left untouched.
+fn prefer_bounded_probes(
+    db: &Database,
+    inner: &mut Select,
+    original: &planner::PhysicalPlan,
+    proof: &extreme::Proof,
+    rows: usize,
+) -> bool {
+    let Some(witness) = inner.joins.iter().find(|j| j.join_type == JoinType::Anti) else {
+        return false;
+    };
+    inner.query_hints.push(crate::parser::QueryHint::IndexNlj {
+        tables: vec![witness.table.optimizer_hint_name().to_owned()],
+    });
+    let Ok(alternative) = planner::plan_select(db, inner) else {
+        return false;
+    };
+    if !proof.accepts(&alternative.physical) {
+        return false;
+    }
+    // Use the join estimate before LIMIT caps it. Hash startup cannot be
+    // amortized over a fractional scan. Keep its full cost as the ceiling.
+    planner::plan_any(&alternative.physical, &mut |node| {
+        let planner::PhysicalPlan::IndexNestedLoopJoin {
+            join_type: JoinType::Anti,
+            estimated_rows,
+            cost,
+            ..
+        } = node
+        else {
+            return false;
+        };
+        *estimated_rows > rows as f64
+            && crate::engine::cbo::operator_cost::limit(cost, *estimated_rows, rows as f64, 0.0)
+                .weighted_total()
+                < planner::plan_cost_total(original)
     })
 }
 
@@ -546,12 +615,12 @@ pub(crate) fn bound_left_join_driver(
         mut inner,
         removable,
         extreme,
+        residual,
     }) = page_driver(db, select)
     else {
         return Ok(None);
     };
     inner.limit = Some(LimitValue::Rows(rows));
-    let retain_filter = extreme.is_some();
     if let Some(proof) = extreme {
         // Plain EXPLAIN cannot inspect values. Skip the speculative plan.
         if proof.numeric_guard.is_some() && txn.is_none() {
@@ -574,7 +643,17 @@ pub(crate) fn bound_left_join_driver(
             return Ok(None);
         };
         if !proof.accepts(&candidate.physical) {
-            return Ok(None);
+            let large_build = planner::plan_any(&candidate.physical, &mut |node| {
+                matches!(node, planner::PhysicalPlan::HashJoin {
+                    join_type: JoinType::Anti, right, ..
+                } if planner::estimated_rows(right)
+                    > crate::engine::executor::vec::batch::DEFAULT_BATCH_ROWS as f64)
+            });
+            if !large_build
+                || !prefer_bounded_probes(db, &mut inner, &candidate.physical, &proof, rows)
+            {
+                return Ok(None);
+            }
         }
         if let (Some(name), Some(view)) = (proof.numeric_guard, txn) {
             let Some(schema) = grouped::schema(db, &inner.from[0]) else {
@@ -587,9 +666,8 @@ pub(crate) fn bound_left_join_driver(
     }
     let mut mask = removable.into_iter();
     select.joins.retain(|_| mask.next() == Some(false));
-    if !retain_filter {
-        select.selection = None;
-    }
+    let retain_filter = residual.is_some();
+    select.selection = residual;
     let original = select.derived.replace(SubQuery::Select(Box::new(inner)));
     // Replacing the grouped join also changes the scan alias. Its original
     // projection still defines the client-visible column origins.

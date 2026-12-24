@@ -60,6 +60,9 @@ pub struct DerivedOrigin {
     pub merged: bool,
 }
 
+/// Signed display size of a MySQL COUNT result, distinct from a BIGINT column.
+pub(crate) const COUNT_DISPLAY_WIDTH: u32 = 21;
+
 /// Per-column catalog origin for protocol column definitions. All fields are
 /// empty/zero by default; a `Default` value means "no schema source, use
 /// type-derived metadata".
@@ -80,6 +83,10 @@ pub struct ColumnSource {
     /// A direct temporal MIN/MAX expression has different protocol attributes from
     /// its input field and from a materialized copy of the same value.
     pub temporal_extremum: bool,
+    /// GROUP_CONCAT is a computed string until a consumer reads it as a field.
+    pub group_concat: bool,
+    /// A materialized numeric result is a field, even without a catalog origin.
+    pub numeric_field: bool,
     /// Catalog wire representation when the execution type intentionally
     /// groups several SQL domains (e.g. BINARY/VARBINARY as byte vectors).
     pub wire_type: Option<u8>,
@@ -122,6 +129,16 @@ pub struct ColumnSource {
 }
 
 impl ColumnSource {
+    pub(crate) fn materialize_aggregate_field(&mut self) {
+        if self.group_concat {
+            self.decimals = Some(0);
+            if self.wire_type == Some(crate::mysql::protocol::MYSQL_TYPE_LONG_BLOB) {
+                self.wire_type = Some(crate::mysql::protocol::MYSQL_TYPE_BLOB);
+                self.flags |= crate::mysql::protocol::BLOB_FLAG;
+            }
+        }
+    }
+
     pub(crate) fn wire_origin(&self) -> (&str, &str) {
         match &self.derived_origin {
             Some(origin) => (
@@ -140,6 +157,7 @@ impl ColumnSource {
             // update behavior of its input tables.
             use crate::mysql::protocol::{AUTO_INCREMENT_FLAG, ON_UPDATE_NOW_FLAG, TIMESTAMP_FLAG};
             self.temporal_extremum = false;
+            self.materialize_aggregate_field();
             self.flags &=
                 !(Self::KEY_FLAGS | AUTO_INCREMENT_FLAG | TIMESTAMP_FLAG | ON_UPDATE_NOW_FLAG);
         }
@@ -187,6 +205,7 @@ impl ColumnSource {
         self.org_table.clear();
         self.org_name.clear();
         self.derived_origin = None;
+        self.numeric_field = false;
         self.temporal_extremum = matches!(
             column_type,
             ColumnType::Date | ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp

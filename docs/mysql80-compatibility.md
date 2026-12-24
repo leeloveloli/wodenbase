@@ -452,6 +452,17 @@ UTF-8 bytes. Equality, LIKE and full-text term keys retain their own contracts.
   prepared statements, empty results, and CTAS no longer infer types backward from
   the values returned at runtime. `div_precision_increment` and `group_concat_max_len`
   are part of the plan-cache semantic key.
+- Classic protocol column definitions distinguish the display size of a
+  literal `DATE_FORMAT` mask from the space needed to render its values.
+  `COUNT` advertises a display width of 21. A temporal field referenced
+  through a mergeable derived table uses the result character set and
+  retains its temporal type and fractional precision. A stored temporal
+  field or a field behind a materialization boundary uses binary metadata.
+- With `group_concat_max_len` above 512, a direct `GROUP_CONCAT` expression
+  reports `MYSQL_TYPE_LONG_BLOB`. A materialized derived field reports
+  `MYSQL_TYPE_BLOB` and the BLOB flag. Text field display lengths account
+  for the input and result character sets. These protocol lengths do not
+  change the execution byte limit.
 
 ---
 

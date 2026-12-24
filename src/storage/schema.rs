@@ -5420,6 +5420,8 @@ impl TableSchema {
             derived_origin: None,
             canonical_metadata_name: false,
             temporal_extremum: false,
+            group_concat: false,
+            numeric_field: false,
             wire_type,
             schema: self.database.clone(),
             table: alias

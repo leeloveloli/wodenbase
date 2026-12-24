@@ -2670,6 +2670,8 @@ pub(crate) fn columns_for_table_name(table_name: &str) -> Result<Vec<Column>, Qu
                     derived_origin: None,
                     canonical_metadata_name: true,
                     temporal_extremum: false,
+                    group_concat: false,
+                    numeric_field: false,
                     wire_type,
                     schema: def.schema.to_string(),
                     table: def.name.to_string(),

@@ -217,6 +217,7 @@ fn expression_column_source_for_expr(
         source.decimals = Some(31);
     }
     if matches!(expr, Expr::Function { name, .. } if name.eq_ignore_ascii_case("GROUP_CONCAT")) {
+        source.group_concat = true;
         let max_len = self::aggregate::group_concat_max_len().min(u32::MAX as usize) as u32;
         source.length = Some(if max_len <= 512 {
             let max_bytes_per_character = source
@@ -330,8 +331,18 @@ fn expression_column_source_for_expr(
         }
         _ => {}
     }
+    if is_temporal_cast(expr, &descriptor) {
+        source.collation_id = None;
+    }
     source.dynamic_parameter |= crate::engine::expr::xml::parameter_dependent_result(expr);
     source
+}
+
+fn is_temporal_cast(expr: &Expr, descriptor: &crate::engine::expr_type::ExprType) -> bool {
+    matches!(
+        descriptor.kind,
+        crate::engine::expr_type::ExprTypeKind::Temporal { .. }
+    ) && matches!(expr,Expr::Function{name,..} if name.eq_ignore_ascii_case("CAST"))
 }
 
 fn context_free_expr_descriptor(expr: &Expr) -> crate::engine::expr_type::ExprType {
@@ -7431,12 +7442,28 @@ pub(in crate::engine::executor) fn publish_derived_columns(
     columns: &mut [Column],
 ) -> Result<(), QueryError> {
     planner::apply_derived_column_aliases(table, columns.iter_mut().map(|c| &mut c.name))?;
-    if table.name == "$nested_join_preserve" || query.as_select().is_some_and(|s| s.inlined_cte) {
+    if table.name == "$nested_join_preserve" {
         return Ok(());
     }
-    let publish = planner::derived_publishes_names(query) && !table.has_no_merge_hint(hints);
+    let inlined = query.as_select().is_some_and(|s| s.inlined_cte);
+    let publish = !table.has_no_merge_hint(hints)
+        && if inlined {
+            query
+                .as_select()
+                .is_some_and(|s| !s.no_merge && planner::derived_mergeable(s))
+        } else {
+            planner::derived_publishes_names(query)
+        };
     let alias = table.alias.as_ref().unwrap_or(&table.name);
     for column in columns {
+        if inlined
+            && !matches!(
+                column.column_type,
+                ColumnType::Time | ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+            )
+        {
+            continue;
+        }
         column
             .source
             .publish_derived(alias, Arc::from(column.name.as_str()), publish);
@@ -7590,12 +7617,8 @@ fn execute_derived_select(
     registry: &SessionRegistry,
 ) -> Result<QueryResponse, QueryError> {
     let _rrf_window = hybrid::window_for_select(db, &stmt)?;
-    if let Some(mut response) = super::cte::streaming_aggregate::try_execute(db, txn, &stmt)? {
-        // The native relation exposes internal descriptors. Retain the same
-        // protocol metadata as the ordinary derived SELECT boundary.
-        if let QueryResponse::StreamingResultSet(result) = &mut response {
-            result.columns = describe_select_columns(db, &stmt)?;
-        }
+    if let Some(response) = super::cte::streaming_aggregate::try_execute(db, txn, &stmt)? {
+        // The fused producer already bound public names and field attributes.
         return Ok(response);
     }
     let Some(derived) = stmt.derived.take() else {

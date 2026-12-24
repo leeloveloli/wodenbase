@@ -692,7 +692,9 @@ pub(crate) fn execute_physical_select(
     super::analyze_stats::register_execution_plan(plan)?;
     let execute = || {
         super::eval::with_subquery_context(db, txn, || {
-            execute_physical_select_inner(db, txn, stmt, plan)
+            let mut response = execute_physical_select_inner(db, txn, stmt, plan)?;
+            publish_group_fields(stmt, plan, &mut response);
+            Ok(response)
         })
     };
     // Install single-table partition pruning around the complete operator
@@ -1016,8 +1018,63 @@ pub(crate) fn execute_compiled_select(
     stmt: &Select,
     compiled: &crate::engine::cache::CompiledSelectPlan,
 ) -> Result<QueryResponse, QueryError> {
-    let response = execute_compiled_select_inner(db, txn, stmt, compiled)?;
+    let mut response = execute_compiled_select_inner(db, txn, stmt, compiled)?;
+    publish_group_fields(stmt, &compiled.physical, &mut response);
     Ok(apply_merged_output(stmt, response))
+}
+
+// A temporary grouping publishes COUNT as a field, while PREPARE
+// describes an expression. Ordered and DISTINCT aggregates can require
+// a separate sorted input instead of a temporary grouping table.
+pub(in crate::engine::executor) fn publish_group_fields(
+    stmt: &Select,
+    plan: &PhysicalPlan,
+    response: &mut QueryResponse,
+) {
+    if stmt.group_by.is_empty() || crate::planner::limit_usize(stmt.limit.as_ref()) == Some(0) {
+        return;
+    }
+    let aggregates = match super::vec_bridge::hash_aggregate_node(plan) {
+        Some(
+            PhysicalPlan::HashAggregate { aggregates, .. }
+            | PhysicalPlan::ParallelHashAggregate { aggregates, .. },
+        ) => aggregates,
+        // An explicit sort materializes the grouping input even when
+        // the final accumulator itself can stream from that sort.
+        Some(PhysicalPlan::StreamingAggregate {
+            input, aggregates, ..
+        }) if matches!(
+            input.as_ref(),
+            PhysicalPlan::Sort { .. }
+                | PhysicalPlan::ParallelSort { .. }
+                | PhysicalPlan::IncrementalSort { .. }
+        ) =>
+        {
+            aggregates
+        }
+        _ => return,
+    };
+    if aggregates.iter().any(|expr| {
+        matches!(expr, Expr::Function { name, distinct, .. }
+            if *distinct || name.eq_ignore_ascii_case("GROUP_CONCAT")
+                || name.eq_ignore_ascii_case("__GC_ORDERED"))
+    }) {
+        return;
+    }
+    for (i, item) in stmt.projection.iter().enumerate() {
+        // A wildcard changes subsequent slot numbers.
+        let SelectItem::Expr { expr, .. } = item else {
+            break;
+        };
+        if matches!(expr, Expr::Function { name, .. } if name.eq_ignore_ascii_case("COUNT")) {
+            let Ok(columns) = super::derived_response_columns(response) else {
+                return;
+            };
+            if let Some(column) = columns.get_mut(i) {
+                column.source.numeric_field = true;
+            }
+        }
+    }
 }
 
 pub(super) fn apply_merged_output(stmt: &Select, mut response: QueryResponse) -> QueryResponse {
@@ -1356,6 +1413,12 @@ fn refresh_native_result_column_names(
     {
         for (column, item) in columns.iter_mut().zip(&stmt.projection) {
             if let SelectItem::Expr { expr, alias } = item {
+                // Native projection descriptors only carry semantic types.
+                // Preserve the fractional-digit sentinel of a string function.
+                if matches!(expr,Expr::Function{name,..} if name.eq_ignore_ascii_case("DATE_FORMAT"))
+                {
+                    column.source.decimals = Some(31);
+                }
                 if let Some(alias) = alias {
                     column.name.clone_from(alias);
                 } else {

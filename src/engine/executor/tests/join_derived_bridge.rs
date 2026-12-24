@@ -2389,3 +2389,119 @@ fn extreme_page_index_probe_stops_at_first_visible_witness() {
     run("COMMIT");
     check(run(q), 511);
 }
+
+#[test]
+fn extremum_page_repeated_comparisons_and_group_membership() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE events(k INT,rev INT,flag CHAR(2),score INT,ts DATETIME DEFAULT '2024-02-02',KEY(k,rev))",
+        "CREATE TABLE info(k INT,rev INT,title VARCHAR(16),UNIQUE(k,rev))",
+        "CREATE TABLE tags(title VARCHAR(16),name VARCHAR(8))",
+        "INSERT INTO events(k,rev,flag,score) VALUES(1,1,'2',7),(1,2,'2',0),(2,1,'2',NULL),(3,1,'',9),(4,1,'2',8),(4,2,'1',6),(5,1,NULL,9),(6,1,'3',4),(6,1,'3',5)",
+        "INSERT INTO info VALUES(1,2,'A'),(2,1,'B'),(3,1,'C'),(4,1,'D'),(4,2,'E'),(5,1,'F'),(6,1,'G')",
+        "INSERT INTO tags VALUES('A','x'),('A','y')",
+    ] { e.execute(sql).unwrap(); }
+    let run = |q: &str| rows_of(e.execute(q).unwrap().materialize().unwrap());
+    let plan = |q: &str| run(&format!("EXPLAIN ANALYZE {q}"))[0][0].to_display_string();
+    let base = EXTREME_PAGE
+        .replace("e.flag=0", "e.flag<>0 AND e.flag<>1")
+        .replace("MAX(rev) AS high", "MAX(score) AS high, MIN(rev) AS low")
+        .replace("LIMIT 1,2", "LIMIT 10");
+    let extra = base.replace("WHERE 1=1 AND !", "WHERE unused.high>5 AND 1=1 AND !");
+    for (q, n) in [(&base, 5), (&extra, 2)] {
+        let p = plan(q);
+        assert!(p.contains("anti join") && !p.contains("<unused>"), "{p}");
+        let mut got = run(q);
+        let mut expected = run(&q.replace("LIMIT 10", ""));
+        for rows in [&mut got, &mut expected] {
+            rows.sort_by_key(|r| format!("{r:?}"));
+        }
+        assert_eq!(got, expected);
+        assert_eq!(got.len(), n);
+    }
+    for q in [
+        extra.replace("high>5", "high<5"),
+        extra.replace("SELECT e.k", "SELECT unused.low,e.k"),
+        extra.replace("MAX(score)", "SUM(score)"),
+    ] {
+        assert!(!plan(&q).contains("anti join"), "{q}");
+    }
+    e.execute("UPDATE events SET flag='x' WHERE k=2").unwrap();
+    assert!(!plan(&base).contains("anti join"));
+}
+
+#[test]
+fn materialized_group_concat_field_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let mut run = |q: &str| support::execute_materialized(&e, &mut session, q).unwrap();
+    run("CREATE TABLE words(k INT,v VARCHAR(10) CHARACTER SET utf8mb4)");
+    run("INSERT INTO words VALUES(1,'A'),(1,'B')");
+    for limit in [512, 513, 1024] {
+        run(&format!("SET group_concat_max_len={limit}"));
+        for arg in ["v", "CAST(v AS BINARY)"] {
+            let inner = format!("SELECT GROUP_CONCAT({arg} ORDER BY v) x FROM words GROUP BY k");
+            for (q, derived) in [
+                (inner.clone(), false),
+                (format!("SELECT d.x FROM ({inner}) d"), true),
+                (format!("WITH d AS ({inner}) SELECT x FROM d"), true),
+            ] {
+                let QueryResponse::ResultSet(r) = run(&q) else {
+                    panic!()
+                };
+                let f = &r.columns[0].source;
+                assert_eq!(f.decimals, Some(if derived { 0 } else { 31 }), "{q} {f:?}");
+                assert_eq!(
+                    f.length,
+                    Some(limit * if arg == "v" { 4 } else { 1 }),
+                    "{q} {f:?}"
+                );
+                if limit > 512 {
+                    assert_eq!(
+                        f.wire_type,
+                        Some(if derived { 252 } else { 251 }),
+                        "{q} {f:?}"
+                    );
+                    assert_eq!(
+                        f.flags & crate::mysql::protocol::BLOB_FLAG != 0,
+                        derived,
+                        "{q} {f:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn empty_driver_joined_producer_keeps_binding_and_side_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let mut run = |q: &str| support::execute_materialized(&e, &mut session, q);
+    run("CREATE TABLE sample(k INT,v INT)").unwrap();
+    run("INSERT INTO sample VALUES (1,2),(1,4),(1,4),(2,8)").unwrap();
+    let s = "SELECT c.k,t.v FROM (SELECT k,COUNT(*) n FROM sample WHERE k>9 GROUP BY k) c
+        LEFT JOIN (SELECT a.* FROM sample a JOIN (SELECT k,MAX(v) mx FROM sample GROUP BY k) b
+                   ON a.k=b.k AND a.v=b.mx) t ON c.k=t.k";
+    assert!(rows_of(run(s).unwrap()).is_empty());
+    let plan = rows_of(run(&format!("EXPLAIN ANALYZE {s}")).unwrap())[0][0].to_display_string();
+    assert!(
+        !plan
+            .lines()
+            .any(|l| l.contains("scan on a ") && l.contains("rows=4 loops=1")),
+        "{plan}"
+    );
+    assert_eq!(rows_of(run(&s.replace("k>9", "k>0")).unwrap()).len(), 3);
+    assert_eq!(
+        run(&s.replace("a.v=b.mx", "a.bad=b.mx"))
+            .unwrap_err()
+            .code(),
+        1054
+    );
+    let warning = s.replace("a.*", "a.k, 1/(a.v-a.v) AS v");
+    assert!(rows_of(run(&warning).unwrap()).is_empty());
+    assert!(!rows_of(run("SHOW WARNINGS").unwrap()).is_empty());
+}
