@@ -26672,6 +26672,321 @@ fn blackbox_fulltext_structural_recovery_rebuilds_from_heap() {
 }
 
 #[test]
+fn fulltext_recovery_replays_partially_flushed_initial_index_file() {
+    use crate::engine::{QueryResponse, StorageQueryEngine};
+    let live_dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let crash_dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let config = test_storage_config(DurabilityMode::Strict, true);
+    let idle_rel_ft;
+    {
+        let engine = StorageQueryEngine::open_with_storage_config_without_background_workers(
+            live_dir.path(),
+            config.clone(),
+        )
+        .unwrap();
+        engine.database().stop_buffer_pool_io_for_test();
+        for tbl in ["docs_active", "docs_idle"] {
+            engine
+                .execute(&format!(
+                    "CREATE TABLE {tbl} (\
+                     id INT PRIMARY KEY, \
+                     cat INT NOT NULL, \
+                     norm_text TEXT NOT NULL, \
+                     KEY idx_cat (cat), \
+                     FULLTEXT KEY ft (norm_text) WITH PARSER mixed WITH (ngram_size=2))"
+                ))
+                .unwrap();
+        }
+        // Probing the empty FULLTEXT index lazily initializes its 2-page B-tree
+        // via AdministrativeFile (FileCreate) and buffers page 0 + page 1 in
+        // separate buffer-pool shards without writing any IndexBatch records.
+        engine
+            .execute(
+                "SELECT id FROM docs_idle \
+                 WHERE MATCH(norm_text) AGAINST('kwalpha' IN BOOLEAN MODE)",
+            )
+            .unwrap()
+            .materialize()
+            .unwrap();
+        engine
+            .execute(
+                "INSERT INTO docs_active VALUES \
+                 (1, 10, 'kwalpha 数据库全文索引恢复'), \
+                 (2, 20, 'kwbeta 并发事务分裂校验')",
+            )
+            .unwrap();
+
+        let db = engine.database();
+        let idle_table = db.table("test.docs_idle").unwrap();
+        let idle_ft_path = db.index_path_for_table_schema(&idle_table, idle_table.id, "ft");
+        idle_rel_ft = idle_ft_path
+            .strip_prefix(live_dir.path())
+            .unwrap()
+            .to_path_buf();
+        let file_key = Arc::new(BufferPool::index_file_key(idle_ft_path.clone()));
+        let meta_frame = db
+            .buffer_pool
+            .lookup_frame(&PageKey {
+                file: file_key,
+                page_id: INDEX_META_PAGE,
+            })
+            .unwrap()
+            .unwrap();
+        assert!(db.buffer_pool.flush_frame(&meta_frame).unwrap());
+        assert_eq!(
+            fs::metadata(&idle_ft_path).unwrap().len(),
+            PAGE_SIZE as u64,
+            "flushing only page 0 leaves a 1-page file whose root_page=1 exceeds page_count=1"
+        );
+        // Snapshot the directory before Drop flushes page 1 or checkpoints,
+        // reproducing SIGKILL right after the background cleaner wrote page 0.
+        crate::util::file::copy_fixture_tree(live_dir.path(), crash_dir.path()).unwrap();
+    }
+
+    let reopened = StorageQueryEngine::open_with_storage_config_without_background_workers(
+        crash_dir.path(),
+        config,
+    )
+    .unwrap();
+    let recovered_ft = crash_dir.path().join(&idle_rel_ft);
+    IndexFile::validate(recovered_ft.clone()).unwrap();
+    assert!(!recovered_ft.with_extension("idx.failed").exists());
+    for tbl in ["docs_idle", "docs_active"] {
+        let QueryResponse::ResultSet(check) = reopened
+            .execute(&format!("CHECK TABLE {tbl} EXTENDED"))
+            .unwrap()
+            .materialize()
+            .unwrap()
+        else {
+            panic!("expected CHECK TABLE result set");
+        };
+        assert!(
+            check
+                .rows
+                .iter()
+                .all(|row| row.get(2) == Some(&Value::String("status".into()))
+                    && row.get(3) == Some(&Value::String("OK".into()))),
+            "{tbl}: {check:?}"
+        );
+    }
+    let QueryResponse::ResultSet(rs) = reopened
+        .execute(
+            "SELECT id FROM docs_active \
+             WHERE MATCH(norm_text) AGAINST('+kwalpha' IN BOOLEAN MODE) ORDER BY id",
+        )
+        .unwrap()
+        .materialize()
+        .unwrap()
+    else {
+        panic!("expected FULLTEXT result set");
+    };
+    assert_eq!(rs.rows, vec![vec![Value::Int(1)]]);
+}
+
+#[test]
+fn fulltext_unfenced_torn_index_rebuilds_from_validated_heap() {
+    use crate::engine::{QueryResponse, StorageQueryEngine};
+    let base_dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let config = test_storage_config(DurabilityMode::Strict, true);
+    let rel_ft;
+    let rel_heap;
+    {
+        let engine = StorageQueryEngine::open_with_storage_config_without_background_workers(
+            base_dir.path(),
+            config.clone(),
+        )
+        .unwrap();
+        engine.database().stop_buffer_pool_io_for_test();
+        engine
+            .execute(
+                "CREATE TABLE docs (\
+                 id INT PRIMARY KEY, \
+                 cat INT NOT NULL, \
+                 norm_text TEXT NOT NULL, \
+                 KEY idx_cat (cat), \
+                 FULLTEXT KEY ft (norm_text) WITH PARSER mixed WITH (ngram_size=2))",
+            )
+            .unwrap();
+        engine
+            .execute("CREATE TABLE sibling_jobs (id INT PRIMARY KEY, state INT NOT NULL)")
+            .unwrap();
+        engine
+            .execute(
+                "INSERT INTO docs VALUES \
+                 (1, 1, 'kwalpha 全文索引崩溃恢复词条核对'), \
+                 (2, 2, 'kwbeta 双字切分混合解析器验证'), \
+                 (3, 1, 'kwalpha kwgamma 堆表权威重建测试'), \
+                 (4, 3, 'kwdelta 独立连接小事务并发写入')",
+            )
+            .unwrap();
+        let db = engine.database();
+        db.checkpoint().unwrap();
+        let table = db.table("test.docs").unwrap();
+        let ft_path = db.index_path_for_table_schema(&table, table.id, "ft");
+        let heap_path = db.table_path(table.id);
+        rel_ft = ft_path.strip_prefix(base_dir.path()).unwrap().to_path_buf();
+        rel_heap = heap_path
+            .strip_prefix(base_dir.path())
+            .unwrap()
+            .to_path_buf();
+        // Post-checkpoint WAL on another table forces unclean recovery without
+        // touching `docs` during index REDO, leaving `ft.idx` unfenced.
+        engine
+            .execute("INSERT INTO sibling_jobs VALUES (1, 7)")
+            .unwrap();
+    }
+
+    let verify_recovered = |engine: &StorageQueryEngine, ft_path: &Path| {
+        assert!(!ft_path.with_extension("idx.failed").exists());
+        assert!(!ft_path.with_extension("idx.corrupt").exists());
+        IndexFile::validate(ft_path.to_path_buf()).unwrap();
+        let QueryResponse::ResultSet(check) = engine
+            .execute("CHECK TABLE docs EXTENDED")
+            .unwrap()
+            .materialize()
+            .unwrap()
+        else {
+            panic!("expected CHECK TABLE result set");
+        };
+        assert!(
+            check
+                .rows
+                .iter()
+                .all(|row| row.get(2) == Some(&Value::String("status".into()))
+                    && row.get(3) == Some(&Value::String("OK".into()))),
+            "{check:?}"
+        );
+        for probe in [
+            "kwalpha",
+            "kwbeta",
+            "kwgamma",
+            "kwdelta",
+            "崩溃恢复",
+            "双字切分",
+        ] {
+            let QueryResponse::ResultSet(ft_rs) = engine
+                .execute(&format!(
+                    "SELECT id FROM docs \
+                     WHERE MATCH(norm_text) AGAINST('+\"{probe}\"' IN BOOLEAN MODE) ORDER BY id"
+                ))
+                .unwrap()
+                .materialize()
+                .unwrap()
+            else {
+                panic!("expected FULLTEXT rows");
+            };
+            let QueryResponse::ResultSet(like_rs) = engine
+                .execute(&format!(
+                    "SELECT id FROM docs IGNORE INDEX (ft) \
+                     WHERE norm_text LIKE '%{probe}%' ORDER BY id"
+                ))
+                .unwrap()
+                .materialize()
+                .unwrap()
+            else {
+                panic!("expected LIKE rows");
+            };
+            assert_eq!(ft_rs.rows, like_rs.rows, "mismatch for probe {probe}");
+            assert!(!ft_rs.rows.is_empty(), "empty result for probe {probe}");
+        }
+    };
+
+    // Case 1: Unfenced torn B-tree split (`child page out of range`), including
+    // damaged `.idx` files left behind by an earlier binary prior to upgrade.
+    let split_dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    crate::util::file::copy_fixture_tree(base_dir.path(), split_dir.path()).unwrap();
+    let split_ft = split_dir.path().join(&rel_ft);
+    {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&split_ft)
+            .unwrap();
+        let meta =
+            decode_index_meta(&read_index_page(&mut file, INDEX_META_PAGE).unwrap()).unwrap();
+        let missing_child = meta.next_page_id;
+        let mut root_img = encode_index_tree_page(&IndexPage::Internal(
+            IndexInternalPage::new_generic(vec![], vec![missing_child]),
+        ))
+        .unwrap();
+        stamp_page_owner(&mut root_img, &page_owner(&split_ft), meta.root_page);
+        refresh_page_checksum(&mut root_img);
+        write_index_page(&mut file, meta.root_page, &root_img).unwrap();
+    }
+    assert!(IndexFile::validate(split_ft.clone())
+        .unwrap_err()
+        .message()
+        .contains("child page out of range"));
+    assert!(!split_ft.with_extension("idx.failed").exists());
+    let reopened = StorageQueryEngine::open_with_storage_config_without_background_workers(
+        split_dir.path(),
+        config.clone(),
+    )
+    .unwrap();
+    verify_recovered(&reopened, &split_ft);
+    drop(reopened);
+
+    // Case 2: 0-byte `.idx` file created on disk before initial WAL flush.
+    let zero_dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    crate::util::file::copy_fixture_tree(base_dir.path(), zero_dir.path()).unwrap();
+    let zero_ft = zero_dir.path().join(&rel_ft);
+    OpenOptions::new()
+        .write(true)
+        .open(&zero_ft)
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    let reopened_zero = StorageQueryEngine::open_with_storage_config_without_background_workers(
+        zero_dir.path(),
+        config.clone(),
+    )
+    .unwrap();
+    verify_recovered(&reopened_zero, &zero_ft);
+    drop(reopened_zero);
+
+    // Case 3: Persistent `.idx.corrupt` fence must still reject startup.
+    let fenced_dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    crate::util::file::copy_fixture_tree(base_dir.path(), fenced_dir.path()).unwrap();
+    let fenced_ft = fenced_dir.path().join(&rel_ft);
+    fs::write(
+        fenced_ft.with_extension("idx.corrupt"),
+        b"posting corruption",
+    )
+    .unwrap();
+    let err = StorageQueryEngine::open_with_storage_config_without_background_workers(
+        fenced_dir.path(),
+        config.clone(),
+    )
+    .err()
+    .expect("idx.corrupt fence must still block startup");
+    assert!(err.is(crate::error::catalog::ER_INDEX_CORRUPT), "{err:?}");
+
+    // Case 4: A damaged heap must never be used to reconstruct a FULLTEXT index,
+    // even on the clean-checkpoint Quick validation path.
+    let bad_heap_dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    crate::util::file::copy_fixture_tree(zero_dir.path(), bad_heap_dir.path()).unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(bad_heap_dir.path().join(&rel_ft))
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    let bad_heap_path = bad_heap_dir.path().join(&rel_heap);
+    let mut heap_bytes = fs::read(&bad_heap_path).unwrap();
+    let corrupt_offset = PAGE_SIZE + 24;
+    heap_bytes[corrupt_offset] ^= 0xFF;
+    fs::write(&bad_heap_path, heap_bytes).unwrap();
+    assert!(
+        StorageQueryEngine::open_with_storage_config_without_background_workers(
+            bad_heap_dir.path(),
+            config,
+        )
+        .is_err(),
+        "must refuse FULLTEXT rebuild when the authoritative heap is corrupt"
+    );
+}
+
+#[test]
 fn blackbox_generated_column_replication_preserves_rows_after_reopen() {
     use crate::engine::{QueryResponse, StorageQueryEngine};
     fn copy_tree(source: &Path, target: &Path) {

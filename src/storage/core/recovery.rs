@@ -1449,10 +1449,11 @@ fn apply_redo_record_inner(
             // local tree. Same rule as the online applier.
             if !((physical_replica || state.context.continuation_base.is_some())
                 && is_index_object_path(path))
-                && !existing_file_generation_covers_lsn_with_context(
+                && !existing_file_generation_covers_lsn_for_create(
                     data_dir,
                     path,
                     record.lsn,
+                    after.len(),
                     state.context,
                 )?
             {
@@ -1740,10 +1741,23 @@ fn existing_file_generation_covers_lsn(
     )
 }
 
+#[cfg(test)]
 fn existing_file_generation_covers_lsn_with_context(
     data_dir: &Path,
     relative: &str,
     record_lsn: u64,
+    context: RecoveryContext,
+) -> Result<bool, QueryError> {
+    existing_file_generation_covers_lsn_for_create(
+        data_dir, relative, record_lsn, PAGE_SIZE, context,
+    )
+}
+
+fn existing_file_generation_covers_lsn_for_create(
+    data_dir: &Path,
+    relative: &str,
+    record_lsn: u64,
+    expected_len: usize,
     context: RecoveryContext,
 ) -> Result<bool, QueryError> {
     // XA intent chunks are logical byte streams, not standard pages. Their
@@ -1755,29 +1769,53 @@ fn existing_file_generation_covers_lsn_with_context(
         return Ok(false);
     }
     let path = data_dir.join(relative);
-    let mut file = match File::open(path) {
+    let mut file = match File::open(&path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(io_err(err)),
     };
-    if file.metadata().map_err(io_err)?.len() < PAGE_SIZE as u64 {
+    let file_len = file.metadata().map_err(io_err)?.len();
+    let is_btree_index = is_index_object_path(relative) && relative.ends_with(".idx");
+    // Every published B-tree `.idx` generation contains at least the meta page
+    // and root page; a single-page file is an interrupted buffer-pool flush of
+    // page 0 alone, never a complete newer generation.
+    let min_generation_len = if is_btree_index {
+        (INDEX_EMPTY_ROOT + 1) * PAGE_SIZE as u64
+    } else {
+        PAGE_SIZE as u64
+    };
+    if file_len < min_generation_len {
         return Ok(false);
     }
+    let mut page = vec![0; PAGE_SIZE];
+    file.read_exact(&mut page).map_err(io_err)?;
+    let lsn = page_lsn(&page);
     if relative.ends_with(".zm") {
-        let mut page = vec![0; PAGE_SIZE];
-        file.read_exact(&mut page).map_err(io_err)?;
         let identity = zone_map_page::Identity {
             storage: read_u64(&page, 24),
             generation: read_u64(&page, 32),
             page: 0,
         };
-        return Ok(
-            zone_map_page::View::open(&page, identity).is_ok() && page_lsn(&page) >= record_lsn
-        );
+        return Ok(zone_map_page::View::open(&page, identity).is_ok()
+            && (lsn > record_lsn || (lsn == record_lsn && file_len >= expected_len as u64)));
     }
-    let mut page = vec![0; PAGE_SIZE];
-    file.read_exact(&mut page).map_err(io_err)?;
-    Ok(recovery_page_valid(&page) && page_lsn(&page) >= record_lsn)
+    if !recovery_page_valid(&page) || lsn < record_lsn {
+        return Ok(false);
+    }
+    if lsn == record_lsn {
+        // When page 0 carries the `FileCreate` record's own LSN, an asynchronous
+        // per-shard buffer-pool flush may have written page 0 before `kill -9`
+        // without flushing the remaining pages in `after`. Require the full
+        // created image (and valid B-tree structure for `.idx` files) before
+        // treating `FileCreate` as already durable on disk.
+        if file_len < expected_len as u64 {
+            return Ok(false);
+        }
+        if is_btree_index {
+            return Ok(IndexFile::validate(path).is_ok());
+        }
+    }
+    Ok(true)
 }
 
 // Leave half of unowned admission capacity for WAL decoding, coordinator
