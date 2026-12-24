@@ -355,6 +355,7 @@ impl PartitionWriter {
                         | (u8::from(f.source.canonical_metadata_name) << 2)
                         | (u8::from(f.source.temporal_extremum) << 5)
                         | (u8::from(f.source.group_concat) << 6)
+                        | (u8::from(f.source.numeric_field) << 7)
                         | (u8::from(f.source.derived_origin.is_some()) << 3)
                         | (u8::from(f.source.derived_origin.as_ref().is_some_and(|o| o.merged))
                             << 4)])
@@ -609,6 +610,7 @@ impl PartitionReader {
                         canonical_metadata_name: dynamic_parameter[0] & 4 != 0,
                         temporal_extremum: dynamic_parameter[0] & 32 != 0,
                         group_concat: dynamic_parameter[0] & 64 != 0,
+                        numeric_field: dynamic_parameter[0] & 128 != 0,
                         schema: source_schema,
                         table: source_table,
                         org_table: source_org_table,
@@ -1788,6 +1790,7 @@ mod tests {
             canonical_metadata_name: true,
             temporal_extremum: true,
             group_concat: true,
+            numeric_field: true,
             wire_type: Some(crate::mysql::protocol::MYSQL_TYPE_STRING),
             schema: "db".into(),
             table: "alias_t".into(),

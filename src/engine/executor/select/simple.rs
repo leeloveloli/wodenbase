@@ -2443,7 +2443,9 @@ pub(in crate::engine::executor) fn single_table_result_columns(
                 if let Some(collation) =
                     crate::engine::expr::expr_type_descriptor(expr, table).collation
                 {
-                    source.collation_id = Some(collation.collation_id);
+                    if !super::is_temporal_cast(expr, &descriptor) {
+                        source.collation_id = Some(collation.collation_id);
+                    }
                 }
                 source.length =
                     crate::engine::expr::expression_metadata_length_in_table(expr, table)

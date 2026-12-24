@@ -3114,12 +3114,20 @@ pub fn column_definition_packet_full_into_with_fallback(
         );
     // MySQL exposes direct temporal MIN/MAX as a character result with
     // a temporal type code. Without result conversion its charset is latin1.
-    let temporal_extremum = source.temporal_extremum
-        && matches!(
-            column_type,
-            ColumnType::Date | ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
-        );
-    let collation = if temporal_extremum {
+    let temporal = matches!(
+        column_type,
+        ColumnType::Date | ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
+    );
+    let temporal_extremum = temporal && source.temporal_extremum;
+    // A merged reference uses the result charset for its display length,
+    // but unlike a MIN/MAX expression it retains the field's BINARY flag.
+    let temporal_display = temporal
+        && (temporal_extremum
+            || source
+                .derived_origin
+                .as_ref()
+                .is_some_and(|origin| origin.merged));
+    let collation = if temporal_display {
         if fallback_collation == 0 {
             crate::charset::collation_id("latin1_swedish_ci")
         } else {
@@ -3179,7 +3187,7 @@ pub fn column_definition_packet_full_into_with_fallback(
                 .map_or(1, |info| u32::from(info.max_len));
             field.single_byte_length.saturating_mul(width)
         }
-    } else if (temporal_extremum
+    } else if (temporal_display
         || matches!(
             source.wire_type,
             Some(MYSQL_TYPE_BLOB | MYSQL_TYPE_MEDIUM_BLOB | MYSQL_TYPE_LONG_BLOB)
@@ -3237,6 +3245,7 @@ pub fn column_definition_packet_full_into_with_fallback(
     // BINARY. A materialized derived column is a field even without an origin.
     let numeric = default_flags & NUM_FLAG != 0;
     let numeric_expression = numeric
+        && !source.numeric_field
         && source.org_table.is_empty()
         && !source
             .derived_origin
@@ -3270,13 +3279,14 @@ pub fn column_definition_packet_full_into_with_fallback(
     };
     // Keep display attributes in the executor for materialization. Numeric
     // expressions do not inherit a field's ZEROFILL display flag.
-    let flags = if temporal_extremum {
-        flags & !BINARY_FLAG
-    } else if numeric_expression {
-        flags & !ZEROFILL_FLAG
-    } else {
-        flags
-    };
+    let flags =
+        if temporal_extremum || (numeric && !numeric_expression && source.org_table.is_empty()) {
+            flags & !BINARY_FLAG
+        } else if numeric_expression {
+            flags & !ZEROFILL_FLAG
+        } else {
+            flags
+        };
     // BIT uses binary charset without the string-oriented BINARY flag,
     // including catalog descriptors produced before expression refinement.
     let flags = if matches!(column_type, ColumnType::Bit { .. }) {

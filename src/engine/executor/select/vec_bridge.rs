@@ -1811,7 +1811,7 @@ pub(crate) enum VecResultProjection {
 pub(crate) static NATIVE_RESULT_BATCH_HITS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-fn hash_aggregate_node(plan: &PhysicalPlan) -> Option<&PhysicalPlan> {
+pub(super) fn hash_aggregate_node(plan: &PhysicalPlan) -> Option<&PhysicalPlan> {
     match plan {
         node @ (PhysicalPlan::HashAggregate { .. }
         | PhysicalPlan::StreamingAggregate { .. }

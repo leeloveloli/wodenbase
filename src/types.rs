@@ -60,6 +60,9 @@ pub struct DerivedOrigin {
     pub merged: bool,
 }
 
+/// Signed display size of a MySQL COUNT result, distinct from a BIGINT column.
+pub(crate) const COUNT_DISPLAY_WIDTH: u32 = 21;
+
 /// Per-column catalog origin for protocol column definitions. All fields are
 /// empty/zero by default; a `Default` value means "no schema source, use
 /// type-derived metadata".
@@ -82,6 +85,8 @@ pub struct ColumnSource {
     pub temporal_extremum: bool,
     /// GROUP_CONCAT is a computed string until a consumer reads it as a field.
     pub group_concat: bool,
+    /// A materialized numeric result is a field, even without a catalog origin.
+    pub numeric_field: bool,
     /// Catalog wire representation when the execution type intentionally
     /// groups several SQL domains (e.g. BINARY/VARBINARY as byte vectors).
     pub wire_type: Option<u8>,
@@ -200,6 +205,7 @@ impl ColumnSource {
         self.org_table.clear();
         self.org_name.clear();
         self.derived_origin = None;
+        self.numeric_field = false;
         self.temporal_extremum = matches!(
             column_type,
             ColumnType::Date | ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp

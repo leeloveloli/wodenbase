@@ -1922,6 +1922,10 @@ fn cast_type(args: &[Expr], input: ExprType, context: &TypeContext<'_>) -> ExprT
         },
     };
     let mut result = ExprType::new(kind, nullable);
+    if matches!(kind, ExprTypeKind::Temporal { .. }) {
+        // A conversion may yield NULL even for a non-null argument.
+        result.nullable = true;
+    }
     if matches!(kind, ExprTypeKind::String { .. }) {
         result.coercibility = 2;
     }
@@ -1992,13 +1996,11 @@ pub(crate) fn aggregate_result_type(
                 )
             })
             .unwrap_or_else(|| fixed_integer_result(IntegerWidth::Big, true, false)),
-        "COUNT" => ExprType::new(
-            ExprTypeKind::Integer {
-                width: IntegerWidth::Big,
-                unsigned: false,
-            },
-            false,
-        ),
+        "COUNT" => {
+            let mut result = fixed_integer_result(IntegerWidth::Big, false, false);
+            result.max_octets = Some(crate::types::COUNT_DISPLAY_WIDTH);
+            result
+        }
         "MIN" | "MAX" | "__HIDDEN_FIRST_VALUE" => {
             let mut result = argument.unwrap_or_else(|| ExprType::new(ExprTypeKind::Unknown, true));
             result.nullable = true;
@@ -3419,9 +3421,29 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                             Some(if normalized.as_str() == "TIME_FORMAT" {
                                 (format.len().min(u32::MAX as usize) as u32).saturating_mul(64)
                             } else {
-                                crate::engine::expr::date_format::DateFormatPlan::max_format_bytes(
-                                    format,
-                                )
+                                let width =
+                                    crate::engine::expr::date_format::DateFormatPlan::display_width(
+                                        format,
+                                    );
+                                // The decoded AST is UTF-8. MySQL counts literal bytes in
+                                // the format's character set, including multibyte literals.
+                                if format.is_ascii() {
+                                    width
+                                } else {
+                                    let charset = context.connection_collation_id;
+                                    let encoding = crate::charset::resolve_collation_id(charset)
+                                        .and_then(|info| {
+                                            crate::charset::resolve_charset(info.charset).ok()
+                                        });
+                                    let bytes = crate::charset::encode_string_lossy_cow_info(
+                                        encoding, format,
+                                    )
+                                    .len();
+                                    (u64::from(width) + bytes as u64)
+                                        .saturating_sub(format.len() as u64)
+                                        .min(u64::from(u32::MAX))
+                                        as u32
+                                }
                             })
                         }
                         other => display_octet_bound(&infer_expr_type(other, context))
@@ -4096,7 +4118,7 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                 "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" => {
                     fixed_integer_result(IntegerWidth::Big, true, false)
                 }
-                "COUNT" => fixed_integer_result(IntegerWidth::Big, false, false),
+                "COUNT" => aggregate_result_type(name, argument, context),
                 "SUM" | "AVG" | "MIN" | "MAX" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG" => {
                     aggregate_result_type(normalized.as_str(), argument, context)
                 }

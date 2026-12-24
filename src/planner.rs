@@ -5910,8 +5910,14 @@ pub(crate) fn derived_publishes_names(query: &SubQuery) -> bool {
         SubQuery::Select(inner) => inner,
         _ => return false,
     };
-    !inner.inlined_cte
-        && !inner.from.is_empty()
+    !inner.inlined_cte && derived_mergeable(inner)
+}
+
+pub(crate) fn derived_mergeable(inner: &Select) -> bool {
+    // Internal no_merge barriers also protect rewritten projections.
+    // They do not change the SQL-visible origin. Explicit hints are
+    // checked at the consumer, before publishing the result.
+    !inner.from.is_empty()
         && !inner.distinct
         && inner.limit.is_none()
         && inner.offset.is_none()
@@ -11343,6 +11349,21 @@ pub(crate) fn try_plan_cte_scan(table: &TableRef) -> Option<PhysicalPlan> {
     let mut columns = cte.columns.clone();
     for column in &mut columns {
         column.source.materialize_aggregate_field();
+        if column.source.derived_origin.is_none() {
+            column.source.temporal_extremum = false;
+            column.source.numeric_field |= column.source.org_table.is_empty()
+                && matches!(
+                    column.column_type,
+                    ColumnType::LongLong
+                        | ColumnType::Long
+                        | ColumnType::Short
+                        | ColumnType::MediumInt
+                        | ColumnType::Tiny
+                        | ColumnType::Double
+                        | ColumnType::Float
+                        | ColumnType::Decimal { .. }
+                );
+        }
     }
     Some(PhysicalPlan::CteScan {
         name: table.name.clone(),

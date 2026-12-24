@@ -605,7 +605,13 @@ pub(super) fn index_aggregate_output_meta(
             })
             .unwrap_or_default()
             .nullable_aggregate(output_type),
-        _ => Default::default(),
+        IndexAggOp::CountStar | IndexAggOp::CountColumn(_) | IndexAggOp::CountDistinctColumn(_) => {
+            crate::types::ColumnSource {
+                length: Some(crate::types::COUNT_DISPLAY_WIDTH),
+                flags: crate::mysql::protocol::NOT_NULL_FLAG,
+                ..Default::default()
+            }
+        }
     };
     ColMeta {
         invisible: false,
